@@ -1,11 +1,10 @@
-"""可拖动、可缩放、可调透明度、可一键穿透锁定的透明 AI 陪玩留言窗。"""
+"""可拖动、可缩放、可调透明度、带平滑过渡动画与实时运作反馈的透明 AI 陪玩留言窗。"""
 from __future__ import annotations
 
-import html
 import threading
-from typing import Any
+import time
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -15,10 +14,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizeGrip,
     QSlider,
     QSystemTrayIcon,
-    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -30,6 +29,7 @@ from core.dsh_memory import DshMemoryBridge
 from core.personas import PersonaStore
 from ui.dialogs import PersonaEditorDialog, SettingsDialog
 from ui.region_picker import RegionPickerOverlay
+from ui.widgets import MessageCard, PulseDot, ShimmerBar, TypingIndicatorCard
 
 
 def _make_tray_icon() -> QIcon:
@@ -47,12 +47,15 @@ def _make_tray_icon() -> QIcon:
 
 
 class CompanionOverlayWindow(QWidget):
-    """主悬浮留言窗：自由拖动、透明背景、鼠标穿透切换、底部双向对话。"""
+    """主悬浮留言窗：自由拖动、透明背景、平滑动画、实时运作状态反馈、鼠标穿透切换、底部双向对话。"""
 
     # 跨线程安全信号
     sig_append_reply = Signal(object)  # ChatReply
     sig_system_notice = Signal(str)
     sig_game_line_captured = Signal(str)
+    sig_busy_changed = Signal(bool, str, str)  # (is_busy, status_text, accent_color)
+    sig_typing_start = Signal(str, str)        # (who, accent_color)
+    sig_typing_stop = Signal()
 
     def __init__(
         self,
@@ -73,6 +76,12 @@ class CompanionOverlayWindow(QWidget):
         self._region_picker: RegionPickerOverlay | None = None
         self._clipboard_watching = False
         self._last_clipboard_text = ""
+        self._typing_card: TypingIndicatorCard | None = None
+        self._scroll_anim: QPropertyAnimation | None = None
+        self._win_anim: QPropertyAnimation | None = None
+        self._active_requests = 0
+        self._busy_started_at = 0.0
+        self._busy_base_text = ""
 
         # OCR 捕获器
         saved_region = config.get("capture", "region", default=None)
@@ -85,16 +94,22 @@ class CompanionOverlayWindow(QWidget):
             stable_ms=int(config.get("capture", "stable_ms", default=500)),
         )
 
-        # 剪贴板轮询定时器（剪贴板模式时使用）
+        # 剪贴板轮询定时器
         self._clipboard_timer = QTimer(self)
         self._clipboard_timer.setInterval(450)
         self._clipboard_timer.timeout.connect(self._poll_clipboard)
+
+        # 耗时状态计时刷新器（每秒跳动，让用户直观知道程序仍在响应）
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(250)
+        self._busy_timer.timeout.connect(self._refresh_busy_elapsed)
 
         self._setup_window()
         self._build_ui()
         self._setup_tray()
         self._connect_signals()
         self._refresh_persona_ui()
+        self._set_idle_status()
 
         self.append_system_message(
             "悬浮留言窗已就绪：按住顶栏可拖动，右下角可缩放；"
@@ -111,9 +126,30 @@ class CompanionOverlayWindow(QWidget):
 
         x = int(self.config.get("window", "x", default=1120))
         y = int(self.config.get("window", "y", default=120))
-        w = int(self.config.get("window", "width", default=380))
-        h = int(self.config.get("window", "height", default=520))
-        self.setGeometry(x, y, max(300, w), max(260, h))
+        w = int(self.config.get("window", "width", default=390))
+        h = int(self.config.get("window", "height", default=540))
+        self.setGeometry(x, y, max(320, w), max(280, h))
+
+    def show_animated(self) -> None:
+        """平滑淡入主悬浮窗。"""
+        self.setWindowOpacity(0.0)
+        self.show()
+        self._win_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._win_anim.setDuration(260)
+        self._win_anim.setStartValue(0.0)
+        self._win_anim.setEndValue(1.0)
+        self._win_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._win_anim.start()
+
+    def hide_animated(self) -> None:
+        """平滑淡出到系统托盘。"""
+        self._win_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._win_anim.setDuration(180)
+        self._win_anim.setStartValue(self.windowOpacity())
+        self._win_anim.setEndValue(0.0)
+        self._win_anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._win_anim.finished.connect(self.hide)
+        self._win_anim.start()
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -127,12 +163,12 @@ class CompanionOverlayWindow(QWidget):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        # 顶部拖动与快捷操作栏
+        # 1) 顶部拖动与快捷操作栏
         top_bar = QHBoxLayout()
         top_bar.setSpacing(4)
 
-        self.lbl_title = QLabel("● 阿甜")
-        self.lbl_title.setStyleSheet("color: #F8FAFC; font-weight: 600; font-size: 12px;")
+        self.lbl_title = QLabel("阿甜")
+        self.lbl_title.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 12px;")
         top_bar.addWidget(self.lbl_title)
         top_bar.addStretch(1)
 
@@ -154,37 +190,66 @@ class CompanionOverlayWindow(QWidget):
             top_bar.addWidget(btn)
         layout.addLayout(top_bar)
 
-        # 透明度微调条
-        opacity_row = QHBoxLayout()
-        opacity_row.setSpacing(6)
+        # 2) 实时运作状态条 + 流光条（彻底消除“不知道是不是卡了”的感觉）
+        status_row = QHBoxLayout()
+        status_row.setSpacing(6)
+        self.pulse_dot = PulseDot(self)
+        self.lbl_status = QLabel("就绪 · 可直接对话")
+        self.lbl_status.setStyleSheet("color: rgba(226, 232, 240, 0.85); font-size: 11px;")
+
         lbl_op = QLabel("透明")
-        lbl_op.setStyleSheet("color: rgba(226,232,240,0.7); font-size: 11px;")
+        lbl_op.setStyleSheet("color: rgba(148, 163, 184, 0.8); font-size: 11px;")
         self.slider_opacity = QSlider(Qt.Orientation.Horizontal)
         self.slider_opacity.setRange(25, 230)
         self.slider_opacity.setValue(self._bg_alpha)
+        self.slider_opacity.setFixedWidth(72)
         self.slider_opacity.setFixedHeight(14)
         self.slider_opacity.valueChanged.connect(self._on_opacity_changed)
-        opacity_row.addWidget(lbl_op)
-        opacity_row.addWidget(self.slider_opacity, 1)
-        layout.addLayout(opacity_row)
 
-        # 留言显示区域
-        self.chat_view = QTextBrowser()
-        self.chat_view.setOpenExternalLinks(False)
-        self.chat_view.setFrameShape(QTextBrowser.Shape.NoFrame)
-        self.chat_view.setStyleSheet(
+        status_row.addWidget(self.pulse_dot)
+        status_row.addWidget(self.lbl_status, 1)
+        status_row.addWidget(lbl_op)
+        status_row.addWidget(self.slider_opacity)
+        layout.addLayout(status_row)
+
+        self.shimmer_bar = ShimmerBar(self)
+        layout.addWidget(self.shimmer_bar)
+
+        # 3) 卡片式留言滚动区（带淡入和平滑滚底）
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setStyleSheet(
             """
-            QTextBrowser {
+            QScrollArea { background: transparent; border: none; }
+            QScrollArea > QWidget > QWidget { background: transparent; }
+            QScrollBar:vertical {
                 background: transparent;
-                color: #F8FAFC;
-                border: none;
-                selection-background-color: rgba(255, 143, 177, 0.35);
+                width: 6px;
+                margin: 2px 0;
             }
+            QScrollBar::handle:vertical {
+                background: rgba(255, 255, 255, 0.22);
+                border-radius: 3px;
+                min-height: 24px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: rgba(255, 143, 177, 0.55);
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
             """
         )
-        layout.addWidget(self.chat_view, 1)
 
-        # 底部双向对话栏（单人时自动隐藏目标下拉，多人时可切指定 AI）
+        self.messages_host = QWidget()
+        self.messages_layout = QVBoxLayout(self.messages_host)
+        self.messages_layout.setContentsMargins(0, 4, 4, 4)
+        self.messages_layout.setSpacing(7)
+        self.messages_layout.addStretch(1)
+        self.scroll_area.setWidget(self.messages_host)
+        layout.addWidget(self.scroll_area, 1)
+
+        # 4) 底部双向对话栏
         input_row = QHBoxLayout()
         input_row.setSpacing(5)
 
@@ -193,11 +258,11 @@ class CompanionOverlayWindow(QWidget):
         self.cmb_target.setStyleSheet(
             """
             QComboBox {
-                background: rgba(15, 23, 42, 0.65);
+                background: rgba(15, 23, 42, 0.68);
                 color: #F8FAFC;
                 border: 1px solid rgba(255,255,255,0.16);
                 border-radius: 6px;
-                padding: 3px 6px;
+                padding: 4px 6px;
                 font-size: 12px;
             }
             """
@@ -209,21 +274,22 @@ class CompanionOverlayWindow(QWidget):
         self.ed_input.setStyleSheet(
             """
             QLineEdit {
-                background: rgba(15, 23, 42, 0.65);
+                background: rgba(15, 23, 42, 0.68);
                 color: #F8FAFC;
                 border: 1px solid rgba(255,255,255,0.16);
-                border-radius: 6px;
-                padding: 5px 8px;
+                border-radius: 7px;
+                padding: 6px 9px;
                 font-size: 12px;
             }
             QLineEdit:focus {
-                border-color: rgba(255, 143, 177, 0.75);
+                border-color: rgba(255, 143, 177, 0.85);
             }
             """
         )
         input_row.addWidget(self.ed_input, 1)
 
         self.btn_send = self._make_small_btn("发送", "立即发送给对应 AI")
+        self.btn_send.setFixedHeight(28)
         input_row.addWidget(self.btn_send)
 
         grip = QSizeGrip(self)
@@ -243,13 +309,20 @@ class CompanionOverlayWindow(QWidget):
                 background: rgba(255, 255, 255, 0.10);
                 color: #F1F5F9;
                 border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 5px;
-                padding: 2px 7px;
+                border-radius: 6px;
+                padding: 3px 8px;
                 font-size: 11px;
             }
             QPushButton:hover {
                 background: rgba(255, 143, 177, 0.30);
-                border-color: rgba(255, 143, 177, 0.65);
+                border-color: rgba(255, 143, 177, 0.68);
+            }
+            QPushButton:pressed {
+                background: rgba(255, 143, 177, 0.48);
+            }
+            QPushButton:disabled {
+                color: rgba(148, 163, 184, 0.6);
+                background: rgba(255, 255, 255, 0.05);
             }
             """
         )
@@ -260,8 +333,8 @@ class CompanionOverlayWindow(QWidget):
             f"""
             QWidget#container {{
                 background-color: rgba(15, 18, 28, {self._bg_alpha});
-                border: 1px solid rgba(255, 255, 255, 0.16);
-                border-radius: 12px;
+                border: 1px solid rgba(255, 255, 255, 0.18);
+                border-radius: 13px;
             }}
             """
         )
@@ -298,13 +371,50 @@ class CompanionOverlayWindow(QWidget):
         self.btn_persona.clicked.connect(self._open_persona_dialog)
         self.btn_lock.clicked.connect(lambda: self.set_click_through(not self._click_through))
         self.btn_settings.clicked.connect(self._open_settings_dialog)
-        self.btn_hide.clicked.connect(self.hide)
+        self.btn_hide.clicked.connect(self.hide_animated)
         self.btn_send.clicked.connect(self._on_user_send)
         self.ed_input.returnPressed.connect(self._on_user_send)
 
         self.sig_append_reply.connect(self._schedule_reply_display)
         self.sig_system_notice.connect(self.append_system_message)
         self.sig_game_line_captured.connect(self._on_game_line_captured)
+        self.sig_busy_changed.connect(self._on_busy_changed)
+        self.sig_typing_start.connect(self._show_typing_card)
+        self.sig_typing_stop.connect(self._hide_typing_card)
+
+    # ---------- 运作状态反馈 ----------
+    def _set_idle_status(self) -> None:
+        if self.ocr_worker.is_running() or self._clipboard_watching:
+            mode_txt = "剪贴板监听中" if self._clipboard_watching else "OCR 监听中"
+            self.pulse_dot.set_state("#34D399", pulsing=True)
+            self.lbl_status.setText(f"{mode_txt} · 等待游戏新台词")
+            self.shimmer_bar.set_active(False)
+        else:
+            self.pulse_dot.set_state("#94A3B8", pulsing=False)
+            self.lbl_status.setText("就绪 · 可直接对话或点“开始捕获”")
+            self.shimmer_bar.set_active(False)
+
+    def _on_busy_changed(self, is_busy: bool, text: str, accent: str) -> None:
+        if is_busy:
+            self._active_requests += 1
+            self._busy_started_at = time.monotonic()
+            self._busy_base_text = text
+            self.pulse_dot.set_state(accent, pulsing=True)
+            self.shimmer_bar.set_active(True, accent)
+            self.lbl_status.setText(f"{text} (0.0s)")
+            self._busy_timer.start()
+        else:
+            self._active_requests = max(0, self._active_requests - 1)
+            if self._active_requests == 0:
+                self._busy_timer.stop()
+                self._set_idle_status()
+
+    def _refresh_busy_elapsed(self) -> None:
+        if self._active_requests <= 0:
+            self._busy_timer.stop()
+            return
+        elapsed = time.monotonic() - self._busy_started_at
+        self.lbl_status.setText(f"{self._busy_base_text} ({elapsed:.1f}s)")
 
     # ---------- 鼠标拖动 ----------
     def mousePressEvent(self, event) -> None:
@@ -351,13 +461,13 @@ class CompanionOverlayWindow(QWidget):
             flags &= ~Qt.WindowType.WindowTransparentForInput
             self.append_system_message("已解除鼠标穿透，可正常拖动与对话。")
         self.setWindowFlags(flags)
-        self.show()
+        self.show_animated()
 
     # ---------- 角色人数 & 目标切换 ----------
     def _refresh_persona_ui(self) -> None:
         active = self.director.get_active_personas()
         names = " · ".join(p.name for p in active)
-        self.lbl_title.setText(f"● {names} ({len(active)}人)")
+        self.lbl_title.setText(f"{names} ({len(active)}人)")
 
         self.cmb_target.clear()
         if len(active) <= 1:
@@ -371,23 +481,57 @@ class CompanionOverlayWindow(QWidget):
                 self.cmb_target.addItem(f"对 {p.name}", p.id)
             self.ed_input.setPlaceholderText("发消息（也可输入 @角色名 指定单聊）…")
 
-    # ---------- 留言渲染 ----------
+    # ---------- 卡片消息渲染 + 平滑滚动 ----------
+    def _insert_card(self, widget: QWidget) -> None:
+        # 始终插在底部 stretch 之前，最多保留 80 条防内存增长
+        insert_idx = max(0, self.messages_layout.count() - 1)
+        if self._typing_card is not None and widget is not self._typing_card:
+            typing_idx = self.messages_layout.indexOf(self._typing_card)
+            if typing_idx >= 0:
+                insert_idx = typing_idx
+        self.messages_layout.insertWidget(insert_idx, widget)
+
+        while self.messages_layout.count() > 82:
+            item = self.messages_layout.takeAt(0)
+            if item and item.widget() is not None and item.widget() is not self._typing_card:
+                item.widget().deleteLater()
+
+        QTimer.singleShot(25, self._smooth_scroll_to_bottom)
+
+    def _smooth_scroll_to_bottom(self) -> None:
+        bar = self.scroll_area.verticalScrollBar()
+        target = bar.maximum()
+        if target <= bar.value():
+            bar.setValue(target)
+            return
+        if self._scroll_anim is not None:
+            self._scroll_anim.stop()
+        self._scroll_anim = QPropertyAnimation(bar, b"value", self)
+        self._scroll_anim.setDuration(220)
+        self._scroll_anim.setStartValue(bar.value())
+        self._scroll_anim.setEndValue(target)
+        self._scroll_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._scroll_anim.start()
+
     def append_system_message(self, text: str) -> None:
-        safe = html.escape(text)
-        self.chat_view.append(
-            f'<div style="color: rgba(148,163,184,0.88); font-size: 11px; margin: 3px 0;">[系统] {safe}</div>'
-        )
-        self._scroll_bottom()
+        card = MessageCard("system", "", text, parent=self.messages_host)
+        self._insert_card(card)
 
     def append_user_message(self, text: str, target_label: str = "") -> None:
-        safe = html.escape(text)
-        prefix = f"你 → {html.escape(target_label)}" if target_label else "你"
-        self.chat_view.append(
-            f'<div style="margin: 5px 0; font-size: 13px; line-height: 1.45;">'
-            f'<span style="color: #93C5FD; font-weight: 600;">{prefix}：</span>'
-            f'<span style="color: #F8FAFC;">{safe}</span></div>'
-        )
-        self._scroll_bottom()
+        title = f"你 → {target_label}" if target_label else "你"
+        card = MessageCard("user", title, text, parent=self.messages_host)
+        self._insert_card(card)
+
+    def _show_typing_card(self, who: str, accent: str) -> None:
+        self._hide_typing_card()
+        self._typing_card = TypingIndicatorCard(who, accent, parent=self.messages_host)
+        self._insert_card(self._typing_card)
+
+    def _hide_typing_card(self) -> None:
+        if self._typing_card is not None:
+            self.messages_layout.removeWidget(self._typing_card)
+            self._typing_card.deleteLater()
+            self._typing_card = None
 
     def _schedule_reply_display(self, reply: ChatReply) -> None:
         if reply.delay_ms > 0:
@@ -396,20 +540,9 @@ class CompanionOverlayWindow(QWidget):
             self._render_ai_reply(reply)
 
     def _render_ai_reply(self, reply: ChatReply) -> None:
-        color = reply.color or "#FF8FB1"
-        name = html.escape(reply.persona_name)
-        tag = html.escape(reply.tag)
-        body = html.escape(reply.text).replace("\n", "<br/>")
-        self.chat_view.append(
-            f'<div style="margin: 6px 0; font-size: 13px; line-height: 1.48;">'
-            f'<span style="color: {color}; font-weight: 700;">[{tag}] {name}：</span>'
-            f'<span style="color: #F8FAFC;">{body}</span></div>'
-        )
-        self._scroll_bottom()
-
-    def _scroll_bottom(self) -> None:
-        bar = self.chat_view.verticalScrollBar()
-        bar.setValue(bar.maximum())
+        title = f"[{reply.tag}] {reply.persona_name}"
+        card = MessageCard("ai", title, reply.text, accent_color=reply.color or "#FF8FB1", parent=self.messages_host)
+        self._insert_card(card)
 
     # ---------- 玩家双向对话 ----------
     def _on_user_send(self) -> None:
@@ -421,22 +554,32 @@ class CompanionOverlayWindow(QWidget):
         selected_target = str(self.cmb_target.currentData() or "__all__") if self.cmb_target.isVisible() else None
         targets, clean_body = self.director.resolve_user_target(text, selected_target)
         target_label = targets[0].name if len(targets) == 1 else "全员"
+        accent = targets[0].color if targets else "#FF8FB1"
+
         self.append_user_message(clean_body, target_label=target_label)
+        self.sig_busy_changed.emit(True, f"{target_label} 正在思考回复", accent)
+        self.sig_typing_start.emit(target_label, accent)
 
         def _worker() -> None:
             try:
                 replies = self.director.handle_user_chat(text, selected_target_id=selected_target)
+                self.sig_typing_stop.emit()
                 for rep in replies:
                     self.sig_append_reply.emit(rep)
             except Exception as exc:
+                self.sig_typing_stop.emit()
                 self.sig_system_notice.emit(str(exc))
+            finally:
+                self.sig_busy_changed.emit(False, "", accent)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     # ---------- 游戏台词捕获 ----------
     def _start_region_picker(self) -> None:
+        self.lbl_status.setText("正在框选对话框区域…（按 ESC 取消）")
         self._region_picker = RegionPickerOverlay()
         self._region_picker.region_selected.connect(self._on_region_selected)
+        self._region_picker.cancelled.connect(self._set_idle_status)
         self._region_picker.show()
 
     def _on_region_selected(self, x: int, y: int, w: int, h: int) -> None:
@@ -444,6 +587,7 @@ class CompanionOverlayWindow(QWidget):
         self.config.save()
         self.ocr_worker.set_region((x, y, w, h))
         self.append_system_message(f"已保存对话框区域：({x}, {y}, {w}×{h})。点击“开始捕获”即可边推边聊。")
+        self._set_idle_status()
 
     def _toggle_capture(self) -> None:
         mode = str(self.config.get("capture", "mode", default="ocr"))
@@ -459,11 +603,13 @@ class CompanionOverlayWindow(QWidget):
                 self._clipboard_timer.start()
                 self.btn_capture.setText("停止捕获")
                 self.append_system_message("已开启剪贴板监听（兼容 Textractor / LunaTranslator）。")
+            self._set_idle_status()
             return
 
         if self.ocr_worker.is_running():
             self.ocr_worker.stop()
             self.btn_capture.setText("开始捕获")
+            self._set_idle_status()
         else:
             if not self.ocr_worker.region:
                 self.append_system_message("还没划定对话框区域，正在打开划区工具…")
@@ -471,6 +617,7 @@ class CompanionOverlayWindow(QWidget):
                 return
             self.ocr_worker.start()
             self.btn_capture.setText("停止捕获")
+            self._set_idle_status()
 
     def _poll_clipboard(self) -> None:
         text = QGuiApplication.clipboard().text().strip()
@@ -479,13 +626,21 @@ class CompanionOverlayWindow(QWidget):
             self.sig_game_line_captured.emit(text)
 
     def _on_game_line_captured(self, line: str) -> None:
+        active = self.director.get_active_personas()
+        who = active[0].name if len(active) == 1 else "搭子们"
+        accent = active[0].color if active else "#FF8FB1"
+        self.lbl_status.setText(f"捕获到新台词：{line[:18]}…")
+
         def _worker() -> None:
             try:
+                self.sig_busy_changed.emit(True, f"{who} 正在看新剧情", accent)
                 replies = self.director.record_game_line(line)
                 for rep in replies:
                     self.sig_append_reply.emit(rep)
             except Exception as exc:
                 self.sig_system_notice.emit(str(exc))
+            finally:
+                self.sig_busy_changed.emit(False, "", accent)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -532,13 +687,14 @@ class CompanionOverlayWindow(QWidget):
             self._restore_window()
 
     def _restore_window(self) -> None:
-        self.show()
+        self.show_animated()
         self.raise_()
         self.activateWindow()
 
     def _quit_app(self) -> None:
         self.ocr_worker.stop()
         self._clipboard_timer.stop()
+        self._busy_timer.stop()
         self._save_window_geometry()
         self.config.save()
         self.tray.hide()
