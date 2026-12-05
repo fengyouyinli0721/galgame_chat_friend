@@ -112,6 +112,8 @@ class CompanionOverlayWindow(QWidget):
         self._win_key_timer.setInterval(50)
         self._win_key_timer.timeout.connect(self._poll_windows_key)
 
+        self._auto_start_after_pick = False
+
         self._setup_window()
         self._build_ui()
         self._setup_tray()
@@ -120,8 +122,10 @@ class CompanionOverlayWindow(QWidget):
         self._set_idle_status()
 
         self.append_system_message(
-            "悬浮留言窗已就绪：按住顶栏可拖动，右下角可缩放；"
-            "底部输入框可直接与当前 AI 对话（多人时可用 @角色名 指定）。"
+            "【3步快速上手】\n"
+            "① 划区：打开 Galgame 露出对话框 → 点顶栏「划区」，按住鼠标左键框住台词区域后松手。\n"
+            "② 开始捕获：点顶栏「开始捕获」，程序会自动识别新台词（每攒几句或遇高能剧情自动吐槽）。\n"
+            "③ 随时对话 & 穿透：底部可直接和搭子聊天；点「穿透」防误触，按 Windows 键立即解除。"
         )
 
     def _setup_window(self) -> None:
@@ -180,11 +184,18 @@ class CompanionOverlayWindow(QWidget):
         top_bar.addWidget(self.lbl_title)
         top_bar.addStretch(1)
 
-        self.btn_region = self._make_small_btn("划区", "框选 Galgame 对话框区域")
-        self.btn_capture = self._make_small_btn("开始捕获", "开启/暂停游戏台词捕获")
+        self.btn_region = self._make_small_btn(
+            "划区",
+            "【第1步】先打开 Galgame 露出对话框，点击后按住鼠标左键框选【角色名+台词】区域，松手即保存（右键/ESC取消）",
+        )
+        self.btn_capture = self._make_small_btn(
+            "开始捕获",
+            "【第2步】开启/暂停自动读取游戏台词（OCR模式会自动识别框选区新台词；也可在「设置」切剪贴板模式）",
+        )
         self.btn_persona = self._make_small_btn("搭子/记忆", "选择人数、修改人设、导入 DSH 记忆")
         self.btn_lock = self._make_small_btn("穿透", "开启鼠标穿透防误触（按 Windows 键立即解除）")
         self.btn_settings = self._make_small_btn("设置", "配置 LLM API 与捕获参数")
+        self.btn_help = self._make_small_btn("?", "查看划区、开始捕获与快捷操作说明")
         self.btn_hide = self._make_small_btn("—", "隐藏到系统托盘")
 
         for btn in (
@@ -193,6 +204,7 @@ class CompanionOverlayWindow(QWidget):
             self.btn_persona,
             self.btn_lock,
             self.btn_settings,
+            self.btn_help,
             self.btn_hide,
         ):
             top_bar.addWidget(btn)
@@ -374,11 +386,12 @@ class CompanionOverlayWindow(QWidget):
         self.tray.show()
 
     def _connect_signals(self) -> None:
-        self.btn_region.clicked.connect(self._start_region_picker)
+        self.btn_region.clicked.connect(lambda: self._start_region_picker(auto_start=False))
         self.btn_capture.clicked.connect(self._toggle_capture)
         self.btn_persona.clicked.connect(self._open_persona_dialog)
         self.btn_lock.clicked.connect(lambda: self.set_click_through(not self._click_through))
         self.btn_settings.clicked.connect(self._open_settings_dialog)
+        self.btn_help.clicked.connect(self._show_usage_guide)
         self.btn_hide.clicked.connect(self.hide_animated)
         self.btn_send.clicked.connect(self._on_user_send)
         self.ed_input.returnPressed.connect(self._on_user_send)
@@ -648,18 +661,49 @@ class CompanionOverlayWindow(QWidget):
         threading.Thread(target=_worker, daemon=True).start()
 
     # ---------- 游戏台词捕获 ----------
-    def _start_region_picker(self) -> None:
-        self.lbl_status.setText("正在框选对话框区域…（按 ESC 取消）")
+    def _show_usage_guide(self) -> None:
+        buf_lines = int(self.config.get("director", "buffer_lines", default=3))
+        mode = str(self.config.get("capture", "mode", default="ocr"))
+        mode_desc = "屏幕 OCR（适合汉化 Galgame）" if mode == "ocr" else "剪贴板监听（适合 Textractor / Luna）"
+        region = self.ocr_worker.region
+        region_desc = f"已划区 ({region[0]}, {region[1]}, {region[2]}×{region[3]})" if region else "尚未划区"
+        self.append_system_message(
+            "【使用指南 · 划区与捕获】\n"
+            f"• 当前模式：{mode_desc} ｜ 区域状态：{region_desc}\n"
+            "• 怎么「划区」：先把 Galgame 切出来并显示一句台词 → 点「划区」→ 按住左键把【角色名 + 台词正文】框住松手（尽量避开立绘背景；右键/ESC取消）。\n"
+            f"• 怎么「开始捕获」：划好区后点「开始捕获」，正常推进游戏即可。程序等每句打字机播完自动识别，日常每攒 {buf_lines} 句或遇到高能台词会自动冒泡（不想刷屏可在「设置」里调句数）。\n"
+            "• 怎么「防误触 & 聊剧情」：点「穿透」后鼠标会直接点穿窗口不挡游戏，按一下键盘 Windows 键立刻解除穿透；随时可在底部输入框找搭子聊天。"
+        )
+
+    def _start_region_picker(self, auto_start: bool = False) -> None:
+        self._auto_start_after_pick = auto_start
+        self.lbl_status.setText("正在框选对话框区域…（按住左键拖动，右键/ESC 取消）")
         self._region_picker = RegionPickerOverlay()
         self._region_picker.region_selected.connect(self._on_region_selected)
-        self._region_picker.cancelled.connect(self._set_idle_status)
+        self._region_picker.cancelled.connect(self._on_region_cancelled)
         self._region_picker.show()
+
+    def _on_region_cancelled(self) -> None:
+        self._auto_start_after_pick = False
+        self._set_idle_status()
 
     def _on_region_selected(self, x: int, y: int, w: int, h: int) -> None:
         self.config.set("capture", "region", value=[x, y, w, h])
         self.config.save()
         self.ocr_worker.set_region((x, y, w, h))
-        self.append_system_message(f"已保存对话框区域：({x}, {y}, {w}×{h})。点击“开始捕获”即可边推边聊。")
+        if self._auto_start_after_pick:
+            self._auto_start_after_pick = False
+            self.append_system_message(
+                f"已框选对话框 ({w}×{h})，正在自动开启 OCR 捕获…"
+                "你现在正常点游戏推剧情，搭子就会自动看台词陪你吐槽！"
+            )
+            self.ocr_worker.start()
+            self.btn_capture.setText("停止捕获")
+        else:
+            self.append_system_message(
+                f"已保存对话框区域：({x}, {y}, {w}×{h})。\n"
+                "下一步：点击顶栏「开始捕获」，再切回游戏正常推剧情即可（以后换游戏窗口位置再重新划区）。"
+            )
         self._set_idle_status()
 
     def _toggle_capture(self) -> None:
@@ -675,7 +719,10 @@ class CompanionOverlayWindow(QWidget):
                 self._last_clipboard_text = QGuiApplication.clipboard().text().strip()
                 self._clipboard_timer.start()
                 self.btn_capture.setText("停止捕获")
-                self.append_system_message("已开启剪贴板监听（兼容 Textractor / LunaTranslator）。")
+                self.append_system_message(
+                    "已开启剪贴板监听：在 Textractor / LunaTranslator 中开启“自动复制到剪贴板”，"
+                    "推游戏时搭子就会自动收到新台词。"
+                )
             self._set_idle_status()
             return
 
@@ -685,9 +732,17 @@ class CompanionOverlayWindow(QWidget):
             self._set_idle_status()
         else:
             if not self.ocr_worker.region:
-                self.append_system_message("还没划定对话框区域，正在打开划区工具…")
-                self._start_region_picker()
+                self.append_system_message(
+                    "你还没划定 Galgame 对话框区域！正在为你打开划区遮罩："
+                    "请按住左键框住游戏底部【角色名+台词】后松手，框完会自动开始捕获。"
+                )
+                self._start_region_picker(auto_start=True)
                 return
+            buf_lines = int(self.config.get("director", "buffer_lines", default=3))
+            self.append_system_message(
+                f"正在开启 OCR 捕获（首次启动加载模型需 2~5 秒，请稍候）…\n"
+                f"切回游戏正常推剧情即可，每攒 {buf_lines} 句或遇到高能台词搭子会自动留言。"
+            )
             self.ocr_worker.start()
             self.btn_capture.setText("停止捕获")
             self._set_idle_status()
