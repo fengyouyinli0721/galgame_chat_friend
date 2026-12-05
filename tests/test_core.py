@@ -1,0 +1,150 @@
+"""核心业务逻辑单元测试（无 GUI 依赖，可在任意 Python 环境快速验证）。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import unittest
+import uuid
+
+from core.director import ChatDirector
+from core.dsh_memory import DshMemoryBridge
+from core.personas import Persona, PersonaStore
+
+
+class _FakeLLM:
+    def __init__(self, reply_text: str) -> None:
+        self.reply_text = reply_text
+        self.calls: list[list[dict[str, str]]] = []
+
+    def chat_completion(self, messages: list[dict[str, str]]) -> str:
+        self.calls.append(messages)
+        return self.reply_text
+
+
+class CoreLogicTests(unittest.TestCase):
+    def setUp(self) -> None:
+        base_tmp = Path(__file__).resolve().parent.parent / ".test_tmp"
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        self.root = base_tmp / f"case_{uuid.uuid4().hex[:8]}"
+        self.root.mkdir(parents=True, exist_ok=True)
+
+        # 构造模拟 DSH 记忆库目录
+        self.dsh_dir = self.root / "gemini-memory"
+        (self.dsh_dir / "vaults" / "daily").mkdir(parents=True)
+        (self.dsh_dir / "vaults.json").write_text(
+            json.dumps(
+                [{"id": "daily", "name": "日常聊天", "icon": "💬", "description": "日常记忆"}],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (self.dsh_dir / "vaults" / "daily" / "memories.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "m1",
+                        "category": "preference",
+                        "content": "喜欢纯爱系和悬疑推理系 Galgame，讨厌胃疼 NTR",
+                        "pinned": True,
+                        "importance": 0.9,
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # 构造临时角色库
+        self.personas_dir = self.root / "personas"
+        self.store = PersonaStore(self.personas_dir)
+        self.store.save(
+            Persona(
+                id="ah_tian",
+                name="阿甜",
+                tag="专属搭子",
+                color="#FF8FB1",
+                enabled_by_default=True,
+                persona="温柔带点毒舌的搭子",
+                dsh_memory_vault="daily",
+            )
+        )
+        self.store.save(
+            Persona(
+                id="lao_k",
+                name="老K",
+                tag="列文虎克",
+                color="#60A5FA",
+                persona="专注抓伏笔的推理搭子",
+            )
+        )
+        self.bridge = DshMemoryBridge(str(self.dsh_dir))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+        parent = self.root.parent
+        if parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
+
+    def test_dsh_memory_bridge_discovery_and_format(self) -> None:
+        vaults = self.bridge.list_vaults()
+        self.assertEqual(len(vaults), 1)
+        self.assertEqual(vaults[0].id, "daily")
+        self.assertEqual(vaults[0].memory_count, 1)
+
+        prompt_text = self.bridge.format_vault_as_prompt_text("daily")
+        self.assertIn("喜欢纯爱系和悬疑推理系 Galgame", prompt_text)
+
+    def test_single_persona_default_and_memory_injection(self) -> None:
+        fake_llm = _FakeLLM("这糖也太甜了吧！")
+        director = ChatDirector(
+            llm_client=fake_llm,  # type: ignore[arg-type]
+            persona_store=self.store,
+            memory_bridge=self.bridge,
+            active_persona_ids=["ah_tian"],
+            buffer_lines=2,
+        )
+        # 第一句普通台词先缓冲
+        self.assertEqual(director.record_game_line("今天天气真好。", now=10.0), [])
+        # 第二句触发
+        replies = director.record_game_line("放学一起回家吧。", now=12.0)
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0].persona_id, "ah_tian")
+        self.assertEqual(replies[0].text, "这糖也太甜了吧！")
+        # 校验 DSH 记忆确实注入到 system prompt 中
+        system_msg = fake_llm.calls[0][0]["content"]
+        self.assertIn("喜欢纯爱系和悬疑推理系 Galgame", system_msg)
+        self.assertIn("绝对防剧透铁律", system_msg)
+
+    def test_user_direct_chat_mention_and_cooldown(self) -> None:
+        fake_llm = _FakeLLM("我觉得她刚才躲闪的眼神绝对有鬼。")
+        director = ChatDirector(
+            llm_client=fake_llm,  # type: ignore[arg-type]
+            persona_store=self.store,
+            memory_bridge=self.bridge,
+            active_persona_ids=["ah_tian", "lao_k"],
+            buffer_lines=1,
+            chat_cooldown_sec=10.0,
+        )
+        # 使用 @老K 定向对话
+        replies = director.handle_user_chat("@老K 你觉得她撒谎了吗？", now=100.0)
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0].persona_id, "lao_k")
+
+        # 冷却期内收到游戏台词不会打断聊天
+        self.assertEqual(director.record_game_line("她转身跑了！！", now=105.0), [])
+        # 冷却期结束后恢复自动反应
+        fake_llm.reply_text = json.dumps(
+            [
+                {"id": "ah_tian", "text": "快追上去啊！", "delay_ms": 0},
+                {"id": "lao_k", "text": "不对，她兜里掉东西了。", "delay_ms": 900},
+            ],
+            ensure_ascii=False,
+        )
+        auto_replies = director.record_game_line("地上留下一把钥匙。", now=115.0)
+        self.assertEqual(len(auto_replies), 2)
+        self.assertEqual([r.persona_id for r in auto_replies], ["ah_tian", "lao_k"])
+
+
+if __name__ == "__main__":
+    unittest.main()

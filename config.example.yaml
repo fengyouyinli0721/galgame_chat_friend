@@ -1,0 +1,49 @@
+# galgame_chat_friend 本地配置文件模板
+# 首次运行程序时，若不存在 config.yaml，会自动从本模板复制生成。
+# 注意：config.yaml 已加入 .gitignore，不会上传到 GitHub。
+
+llm:
+  # OpenAI 兼容接口地址（可填 Gemini 代理、DeepSeek、本地 Ollama 等）
+  base_url: "https://api.openai.com/v1"
+  api_key: ""
+  model: "gemini-2.5-flash"
+  temperature: 0.85
+  max_tokens: 512
+  timeout_sec: 30
+
+# 当前启用的 AI 搭子 ID 列表（默认仅 1 人陪玩；可随时在界面勾选扩充到多人）
+active_personas:
+  - "ah_tian"
+
+# 当前游戏档案名称（后续用于按作品隔离长期记忆）
+current_game: "default_game"
+
+# DSH 记忆区路径（留空则自动探测 ~/.dsh/gemini-memory 或 $DSH_HOME/gemini-memory）
+dsh_memory:
+  data_dir: ""
+  max_items_per_persona: 12
+
+# 文本捕获设置
+capture:
+  mode: "ocr"              # ocr | clipboard
+  poll_interval_ms: 300    # 截屏检测间隔
+  stable_ms: 500           # 画面稳定多久认为打字机结束
+  # 对话框截图区域 [x, y, width, height]，可通过界面“划区”按钮框选
+  region: null
+
+# 编排与节奏控制
+director:
+  buffer_lines: 3          # 日常对话攒够几句触发一次自动吐槽
+  max_wait_sec: 10         # 超过多少秒自动触发一次
+  chat_cooldown_sec: 12    # 你刚跟 AI 聊完天后的保护期，防止自动吐槽插嘴
+  anti_spoiler: true       # 严格防剧透模式
+
+# 透明悬浮留言窗状态
+window:
+  x: 1120
+  y: 120
+  width: 380
+  height: 520
+  opacity: 0.88            # 整体背景透明度 (0.15 ~ 1.0)
+  font_size: 13
+  always_on_top: true

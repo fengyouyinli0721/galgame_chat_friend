@@ -1,0 +1,7 @@
+PySide6>=6.7.0
+PyYAML>=6.0.1
+httpx>=0.27.0
+mss>=9.0.1
+Pillow>=10.0.0
+# 可选：汉化 Galgame 屏幕 OCR 识别（如果只用剪贴板/纯聊天可暂不装）
+rapidocr-onnxruntime>=1.3.24

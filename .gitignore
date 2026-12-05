@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Local secrets & runtime state
+config.yaml
+data/
+logs/
+.test_tmp/
+*.db
+*.sqlite
+*.sqlite3
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Added by dsh-github-autopush
+.env
+.env.*
+!.env.example
+node_modules/
+dist/
+build/
+*.pem
+*.key
+*.p12
+.credentials.yaml
+*.log
+.tmp/
