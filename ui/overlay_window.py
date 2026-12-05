@@ -1,6 +1,8 @@
 """可拖动、可缩放、可调透明度、带平滑过渡动画与实时运作反馈的透明 AI 陪玩留言窗。"""
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
 import time
 
@@ -104,6 +106,12 @@ class CompanionOverlayWindow(QWidget):
         self._busy_timer.setInterval(250)
         self._busy_timer.timeout.connect(self._refresh_busy_elapsed)
 
+        # 穿透模式下监听 Windows 键（左/右 Win 键），按下即自动解除穿透
+        self._win_key_was_down = False
+        self._win_key_timer = QTimer(self)
+        self._win_key_timer.setInterval(50)
+        self._win_key_timer.timeout.connect(self._poll_windows_key)
+
         self._setup_window()
         self._build_ui()
         self._setup_tray()
@@ -175,7 +183,7 @@ class CompanionOverlayWindow(QWidget):
         self.btn_region = self._make_small_btn("划区", "框选 Galgame 对话框区域")
         self.btn_capture = self._make_small_btn("开始捕获", "开启/暂停游戏台词捕获")
         self.btn_persona = self._make_small_btn("搭子/记忆", "选择人数、修改人设、导入 DSH 记忆")
-        self.btn_lock = self._make_small_btn("穿透", "开启鼠标穿透防误触（托盘菜单可解锁）")
+        self.btn_lock = self._make_small_btn("穿透", "开启鼠标穿透防误触（按 Windows 键立即解除）")
         self.btn_settings = self._make_small_btn("设置", "配置 LLM API 与捕获参数")
         self.btn_hide = self._make_small_btn("—", "隐藏到系统托盘")
 
@@ -450,18 +458,83 @@ class CompanionOverlayWindow(QWidget):
         self._apply_container_style()
         self._save_window_geometry()
 
-    def set_click_through(self, enabled: bool) -> None:
-        self._click_through = enabled
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
-        flags = self.windowFlags()
+    def _apply_win32_click_through(self, enabled: bool) -> None:
+        """通过 Win32 WS_EX_TRANSPARENT 直接切换鼠标穿透，避免 Qt setWindowFlags 重建窗口导致异常。"""
+        if sys.platform != "win32":
+            return
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOZORDER = 0x0004
+        SWP_FRAMECHANGED = 0x0020
+
+        user32 = ctypes.windll.user32
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         if enabled:
-            flags |= Qt.WindowType.WindowTransparentForInput
-            self.append_system_message("已进入鼠标穿透模式（右键点击系统托盘图标可解除穿透）。")
+            new_style = ex_style | WS_EX_LAYERED | WS_EX_TRANSPARENT
         else:
-            flags &= ~Qt.WindowType.WindowTransparentForInput
-            self.append_system_message("已解除鼠标穿透，可正常拖动与对话。")
-        self.setWindowFlags(flags)
-        self.show_animated()
+            new_style = ex_style & ~WS_EX_TRANSPARENT
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        )
+
+    def _is_windows_key_down(self) -> bool:
+        if sys.platform != "win32":
+            return False
+        VK_LWIN = 0x5B
+        VK_RWIN = 0x5C
+        user32 = ctypes.windll.user32
+        return bool(
+            (user32.GetAsyncKeyState(VK_LWIN) & 0x8000)
+            or (user32.GetAsyncKeyState(VK_RWIN) & 0x8000)
+        )
+
+    def _poll_windows_key(self) -> None:
+        if not self._click_through:
+            self._win_key_timer.stop()
+            self._win_key_was_down = False
+            return
+        is_down = self._is_windows_key_down()
+        if is_down and not self._win_key_was_down:
+            self._win_key_was_down = True
+            self.set_click_through(False)
+            self.raise_()
+        elif not is_down:
+            self._win_key_was_down = False
+
+    def set_click_through(self, enabled: bool) -> None:
+        if self._click_through == enabled:
+            return
+        self._click_through = enabled
+        self._drag_offset = None
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, enabled)
+        self._apply_win32_click_through(enabled)
+
+        if enabled:
+            self.btn_lock.setText("已穿透")
+            self._win_key_was_down = self._is_windows_key_down()
+            self._win_key_timer.start()
+            self.append_system_message("已开启鼠标穿透（按一下键盘 Windows 键即可立即解除穿透）。")
+            self.pulse_dot.set_state("#FBBF24", pulsing=True)
+            self.lbl_status.setText("鼠标穿透中 · 按 Windows 键解除")
+        else:
+            self._win_key_timer.stop()
+            self._win_key_was_down = False
+            self.btn_lock.setText("穿透")
+            self.append_system_message("已解除鼠标穿透，可正常拖动、滚动与对话。")
+            self._set_idle_status()
 
     # ---------- 角色人数 & 目标切换 ----------
     def _refresh_persona_ui(self) -> None:
@@ -695,6 +768,7 @@ class CompanionOverlayWindow(QWidget):
         self.ocr_worker.stop()
         self._clipboard_timer.stop()
         self._busy_timer.stop()
+        self._win_key_timer.stop()
         self._save_window_geometry()
         self.config.save()
         self.tray.hide()
