@@ -9,6 +9,7 @@ import uuid
 
 from core.director import ChatDirector
 from core.dsh_memory import DshMemoryBridge
+from core.game_memory import GameMemoryStore
 from core.personas import Persona, PersonaStore
 
 
@@ -144,6 +145,44 @@ class CoreLogicTests(unittest.TestCase):
         auto_replies = director.record_game_line("地上留下一把钥匙。", now=115.0)
         self.assertEqual(len(auto_replies), 2)
         self.assertEqual([r.persona_id for r in auto_replies], ["ah_tian", "lao_k"])
+
+    def test_game_memory_isolation_and_summary(self) -> None:
+        gm = GameMemoryStore(self.root / "game_memories.db")
+        g1 = gm.create_game("千恋万花", notes="正在推丛雨线", summary="丛雨是村雨丸的守护灵。")
+        g2 = gm.create_game("命运石之门", notes="刚到第3章", summary="冈部伦太郎发了第一条 D-Mail。")
+
+        fake_llm = _FakeLLM("丛雨太可爱了！")
+        director = ChatDirector(
+            llm_client=fake_llm,  # type: ignore[arg-type]
+            persona_store=self.store,
+            memory_bridge=self.bridge,
+            game_memory=gm,
+            current_game_id=g1.id,
+            active_persona_ids=["ah_tian"],
+            buffer_lines=1,
+        )
+        director.record_game_line("丛雨：吾辈才不是小孩子！", now=10.0)
+        sys_g1 = fake_llm.calls[-1][0]["content"]
+        self.assertIn("丛雨是村雨丸的守护灵", sys_g1)
+        self.assertNotIn("D-Mail", sys_g1)
+
+        # 切换到第二部游戏：上下文与记忆必须完全隔离
+        director.switch_game(g2.id)
+        fake_llm.reply_text = "世界线变动了！"
+        director.record_game_line("助手：这根本不科学！", now=20.0)
+        sys_g2 = fake_llm.calls[-1][0]["content"]
+        user_g2 = fake_llm.calls[-1][1]["content"]
+        self.assertIn("D-Mail", sys_g2)
+        self.assertNotIn("丛雨", sys_g2)
+        self.assertNotIn("吾辈才不是小孩子", user_g2)
+
+        # AI 提炼长期记忆写回 SQLite
+        fake_llm.reply_text = "- 已触发 D-Mail，助手对时间机器表示怀疑。"
+        new_sum = director.summarize_current_game()
+        self.assertIn("助手对时间机器表示怀疑", new_sum)
+        reloaded = gm.get_game(g2.id)
+        self.assertIsNotNone(reloaded)
+        self.assertEqual(reloaded.summary, new_sum)
 
 
 if __name__ == "__main__":

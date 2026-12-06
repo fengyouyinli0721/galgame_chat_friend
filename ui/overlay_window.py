@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+from pathlib import Path
 import sys
 import threading
 import time
@@ -25,16 +26,24 @@ from PySide6.QtWidgets import (
 )
 
 from core.capture import ScreenOcrCaptureWorker
-from core.config import ConfigManager
+from core.config import ConfigManager, PROJECT_ROOT
 from core.director import ChatDirector, ChatReply
 from core.dsh_memory import DshMemoryBridge
+from core.game_memory import GameMemoryStore
 from core.personas import PersonaStore
-from ui.dialogs import PersonaEditorDialog, SettingsDialog
+from ui.dialogs import GameMemoryDialog, PersonaEditorDialog, SettingsDialog
 from ui.region_picker import RegionPickerOverlay
 from ui.widgets import MessageCard, PulseDot, ShimmerBar, TypingIndicatorCard
 
 
 def _make_tray_icon() -> QIcon:
+    png_path = PROJECT_ROOT / "assets" / "app_icon.png"
+    ico_path = PROJECT_ROOT / "assets" / "app_icon.ico"
+    for p in (png_path, ico_path):
+        if p.exists():
+            icon = QIcon(str(p))
+            if not icon.isNull():
+                return icon
     pix = QPixmap(32, 32)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
@@ -64,12 +73,14 @@ class CompanionOverlayWindow(QWidget):
         config: ConfigManager,
         persona_store: PersonaStore,
         memory_bridge: DshMemoryBridge,
+        game_memory: GameMemoryStore,
         director: ChatDirector,
     ) -> None:
         super().__init__()
         self.config = config
         self.persona_store = persona_store
         self.memory_bridge = memory_bridge
+        self.game_memory = game_memory
         self.director = director
 
         self._drag_offset: QPoint | None = None
@@ -85,8 +96,9 @@ class CompanionOverlayWindow(QWidget):
         self._busy_started_at = 0.0
         self._busy_base_text = ""
 
-        # OCR 捕获器
-        saved_region = config.get("capture", "region", default=None)
+        # OCR 捕获器：优先载入当前游戏专属划区，没有则回退到全局划区
+        cur_profile = self.game_memory.ensure_game(self.director.current_game_id)
+        saved_region = cur_profile.capture_region or config.get("capture", "region", default=None)
         region_tuple = tuple(saved_region) if isinstance(saved_region, list) and len(saved_region) == 4 else None
         self.ocr_worker = ScreenOcrCaptureWorker(
             on_text=lambda txt: self.sig_game_line_captured.emit(txt),
@@ -119,13 +131,14 @@ class CompanionOverlayWindow(QWidget):
         self._setup_tray()
         self._connect_signals()
         self._refresh_persona_ui()
+        self._refresh_game_selector()
         self._set_idle_status()
 
         self.append_system_message(
             "【3步快速上手】\n"
-            "① 划区：打开 Galgame 露出对话框 → 点顶栏「划区」，按住鼠标左键框住台词区域后松手。\n"
-            "② 开始捕获：点顶栏「开始捕获」，程序会自动识别新台词（每攒几句或遇高能剧情自动吐槽）。\n"
-            "③ 随时对话 & 穿透：底部可直接和搭子聊天；点「穿透」防误触，按 Windows 键立即解除。"
+            "① 选游戏 & 划区：先在上方选好当前游戏记忆区 → 点「划区」，按住左键框住对话框松手。\n"
+            "② 开始捕获：点「开始捕获」，程序自动识别新台词并按游戏隔离记忆（绝不串戏）。\n"
+            "③ 随时对话 & 穿透：底部直接找搭子聊天；点「穿透」防误触，按 Windows 键立即解除。"
         )
 
     def _setup_window(self) -> None:
@@ -209,6 +222,31 @@ class CompanionOverlayWindow(QWidget):
         ):
             top_bar.addWidget(btn)
         layout.addLayout(top_bar)
+
+        # 1.5) 不同游戏独立记忆区快捷切换栏
+        game_row = QHBoxLayout()
+        game_row.setSpacing(5)
+        lbl_game = QLabel("记忆区")
+        lbl_game.setStyleSheet("color: rgba(255, 168, 198, 0.92); font-size: 11px; font-weight: 600;")
+        self.cmb_game = QComboBox()
+        self.cmb_game.setToolTip("切换不同 Galgame 的独立记忆区，剧情上下文与划区互不串戏")
+        self.cmb_game.setStyleSheet(
+            """
+            QComboBox {
+                background: rgba(15, 23, 42, 0.62);
+                color: #F8FAFC;
+                border: 1px solid rgba(255, 168, 198, 0.28);
+                border-radius: 6px;
+                padding: 2px 7px;
+                font-size: 11px;
+            }
+            """
+        )
+        self.btn_game_mem = self._make_small_btn("游戏记忆", "新建/管理不同游戏的独立记忆区、编辑备注与 AI 提炼剧情")
+        game_row.addWidget(lbl_game)
+        game_row.addWidget(self.cmb_game, 1)
+        game_row.addWidget(self.btn_game_mem)
+        layout.addLayout(game_row)
 
         # 2) 实时运作状态条 + 流光条（彻底消除“不知道是不是卡了”的感觉）
         status_row = QHBoxLayout()
@@ -389,6 +427,8 @@ class CompanionOverlayWindow(QWidget):
         self.btn_region.clicked.connect(lambda: self._start_region_picker(auto_start=False))
         self.btn_capture.clicked.connect(self._toggle_capture)
         self.btn_persona.clicked.connect(self._open_persona_dialog)
+        self.btn_game_mem.clicked.connect(self._open_game_memory_dialog)
+        self.cmb_game.currentIndexChanged.connect(self._on_game_combo_changed)
         self.btn_lock.clicked.connect(lambda: self.set_click_through(not self._click_through))
         self.btn_settings.clicked.connect(self._open_settings_dialog)
         self.btn_help.clicked.connect(self._show_usage_guide)
@@ -690,6 +730,7 @@ class CompanionOverlayWindow(QWidget):
     def _on_region_selected(self, x: int, y: int, w: int, h: int) -> None:
         self.config.set("capture", "region", value=[x, y, w, h])
         self.config.save()
+        self.game_memory.update_game(self.director.current_game_id, capture_region=[x, y, w, h])
         self.ocr_worker.set_region((x, y, w, h))
         if self._auto_start_after_pick:
             self._auto_start_after_pick = False
@@ -771,6 +812,61 @@ class CompanionOverlayWindow(QWidget):
                 self.sig_busy_changed.emit(False, "", accent)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---------- 不同游戏独立记忆区切换 ----------
+    def _refresh_game_selector(self) -> None:
+        self.cmb_game.blockSignals(True)
+        self.cmb_game.clear()
+        games = self.game_memory.list_games()
+        cur_id = self.director.current_game_id
+        target_idx = 0
+        for idx, g in enumerate(games):
+            self.cmb_game.addItem(f"《{g.name}》 ({g.event_count}条)", g.id)
+            if g.id == cur_id:
+                target_idx = idx
+        if self.cmb_game.count() > 0:
+            self.cmb_game.setCurrentIndex(target_idx)
+        self.cmb_game.blockSignals(False)
+
+    def _on_game_combo_changed(self, _index: int) -> None:
+        gid = str(self.cmb_game.currentData() or "")
+        if gid and gid != self.director.current_game_id:
+            self._switch_to_game(gid)
+
+    def _open_game_memory_dialog(self) -> None:
+        dlg = GameMemoryDialog(
+            game_memory=self.game_memory,
+            director=self.director,
+            current_game_id=self.director.current_game_id,
+            parent=self,
+        )
+        dlg.game_selected.connect(self._switch_to_game)
+        dlg.exec()
+        self._refresh_game_selector()
+
+    def _switch_to_game(self, game_id: str) -> None:
+        profile = self.director.switch_game(game_id)
+        if profile is None:
+            return
+        self.config.set("current_game", value=profile.id)
+        self.config.save()
+
+        # 同步恢复该游戏专属划区（若该游戏尚未划区则保留当前划区方便直接使用）
+        if profile.capture_region and len(profile.capture_region) == 4:
+            self.ocr_worker.set_region(tuple(profile.capture_region))
+            self.config.set("capture", "region", value=list(profile.capture_region))
+            self.config.save()
+
+        self._refresh_game_selector()
+        region_hint = (
+            f"已自动恢复本作专属划区 ({profile.capture_region[2]}×{profile.capture_region[3]})"
+            if profile.capture_region
+            else "本作尚未单独划区（可直接点「划区」绑定）"
+        )
+        summary_hint = "已载入本作长期记忆" if profile.summary.strip() else "暂无剧情摘要（可在「游戏记忆」中填写或 AI 提炼）"
+        self.append_system_message(
+            f"已切换到独立记忆区《{profile.name}》：{summary_hint}，历史时间线 {profile.event_count} 条，{region_hint}。"
+        )
 
     # ---------- 弹窗：人设与设置 ----------
     def _open_persona_dialog(self) -> None:

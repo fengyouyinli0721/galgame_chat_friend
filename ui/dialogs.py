@@ -1,5 +1,7 @@
-"""人设工坊与 DSH 记忆导入弹窗 + LLM 基础设置弹窗。"""
+"""人设工坊、不同游戏独立记忆区管理弹窗与 LLM 基础设置弹窗。"""
 from __future__ import annotations
+
+import threading
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -10,6 +12,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -23,7 +26,9 @@ from PySide6.QtWidgets import (
 )
 
 from core.config import ConfigManager
+from core.director import ChatDirector
 from core.dsh_memory import DshMemoryBridge
+from core.game_memory import GameMemoryStore
 from core.personas import Persona, PersonaStore, slugify_persona_id
 
 
@@ -339,4 +344,239 @@ class SettingsDialog(QDialog):
         self.config.set("director", "anti_spoiler", value=self.chk_anti_spoiler.isChecked())
         self.config.set("dsh_memory", "data_dir", value=self.ed_dsh_dir.text().strip())
         self.config.save()
+        self.accept()
+
+
+class GameMemoryDialog(QDialog):
+    """按游戏划分独立记忆区：新建/切换/删除游戏档案，编辑剧情备注、AI提炼长期记忆与管理历史。"""
+
+    game_selected = Signal(str)  # selected game_id
+    _sig_summary_done = Signal(str, str)  # (summary_text, error_msg)
+
+    def __init__(
+        self,
+        game_memory: GameMemoryStore,
+        director: ChatDirector,
+        current_game_id: str,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("不同游戏独立记忆区管理")
+        self.resize(840, 560)
+        self.store = game_memory
+        self.director = director
+        self.current_game_id = current_game_id
+        self._viewing_id: str | None = None
+
+        self._sig_summary_done.connect(self._on_summary_done)
+        self._build_ui()
+        self._reload_list(select_id=current_game_id)
+
+    def _build_ui(self) -> None:
+        root = QHBoxLayout(self)
+
+        # 左侧：游戏列表
+        left = QVBoxLayout()
+        left.addWidget(QLabel("游戏独立记忆区（每部作品完全隔离）："))
+        self.list_widget = QListWidget()
+        self.list_widget.currentItemChanged.connect(self._on_select_game)
+        left.addWidget(self.list_widget, 1)
+
+        left_btns = QHBoxLayout()
+        btn_new = QPushButton("+ 新建游戏")
+        btn_new.clicked.connect(self._on_new_game)
+        btn_del = QPushButton("删除")
+        btn_del.clicked.connect(self._on_delete_game)
+        left_btns.addWidget(btn_new)
+        left_btns.addWidget(btn_del)
+        left.addLayout(left_btns)
+        root.addLayout(left, 1)
+
+        # 右侧：当前选中游戏的记忆详情
+        right = QVBoxLayout()
+        form = QFormLayout()
+
+        self.ed_name = QLineEdit()
+        self.lbl_meta = QLabel("")
+        self.lbl_meta.setStyleSheet("color: #888; font-size: 11px;")
+
+        self.ed_notes = QTextEdit()
+        self.ed_notes.setMaximumHeight(88)
+        self.ed_notes.setPlaceholderText(
+            "可记录你当前推到哪条线/哪一章、对角色的印象（会直接喂给搭子，绝不与其他游戏混淆）"
+        )
+
+        self.ed_summary = QTextEdit()
+        self.ed_summary.setMinimumHeight(170)
+        self.ed_summary.setPlaceholderText(
+            "本作已沉淀的剧情节点、人物关系与未解伏笔。\n"
+            "既可手动编辑，也可点击下方「AI 提炼近期剧情」自动总结更新。"
+        )
+
+        form.addRow("游戏名称：", self.ed_name)
+        form.addRow("档案状态：", self.lbl_meta)
+        form.addRow("进度与备注：", self.ed_notes)
+        form.addRow("本作长期记忆：", self.ed_summary)
+        right.addLayout(form, 1)
+
+        tools_row = QHBoxLayout()
+        self.btn_summarize = QPushButton("AI 提炼近期剧情")
+        self.btn_summarize.setToolTip("让当前 LLM 把这部游戏最近的台词与对话总结进本作长期记忆区")
+        self.btn_summarize.clicked.connect(self._on_ai_summarize)
+
+        btn_clear_events = QPushButton("清空本作时间线")
+        btn_clear_events.clicked.connect(self._on_clear_events)
+
+        btn_save = QPushButton("保存修改")
+        btn_save.clicked.connect(self._save_current)
+
+        btn_switch = QPushButton("切换到这部游戏并关闭")
+        btn_switch.setStyleSheet("font-weight: 700;")
+        btn_switch.clicked.connect(self._switch_and_close)
+
+        tools_row.addWidget(self.btn_summarize)
+        tools_row.addWidget(btn_clear_events)
+        tools_row.addStretch(1)
+        tools_row.addWidget(btn_save)
+        tools_row.addWidget(btn_switch)
+        right.addLayout(tools_row)
+
+        root.addLayout(right, 2)
+
+    def _reload_list(self, select_id: str | None = None) -> None:
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        target_row = 0
+        for idx, g in enumerate(self.store.list_games()):
+            active_mark = "★ " if g.id == self.current_game_id else ""
+            item = QListWidgetItem(f"{active_mark}{g.name}  ({g.event_count}条记录)")
+            item.setData(Qt.ItemDataRole.UserRole, g.id)
+            self.list_widget.addItem(item)
+            if select_id and g.id == select_id:
+                target_row = idx
+        self.list_widget.blockSignals(False)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(target_row)
+            gid = self.list_widget.currentItem().data(Qt.ItemDataRole.UserRole)
+            self._load_game(gid)
+
+    def _on_select_game(self, current: QListWidgetItem | None, _prev) -> None:
+        if current is None:
+            return
+        self._load_game(current.data(Qt.ItemDataRole.UserRole))
+
+    def _load_game(self, game_id: str) -> None:
+        g = self.store.get_game(game_id)
+        if g is None:
+            return
+        self._viewing_id = g.id
+        self.ed_name.setText(g.name)
+        self.ed_notes.setPlainText(g.notes)
+        self.ed_summary.setPlainText(g.summary)
+        region_txt = (
+            f"专属划区 ({g.capture_region[2]}×{g.capture_region[3]})"
+            if g.capture_region
+            else "未划区"
+        )
+        self.lbl_meta.setText(f"ID: {g.id} ｜ 时间线记录: {g.event_count} 条 ｜ {region_txt}")
+
+    def _save_current(self) -> bool:
+        if not self._viewing_id:
+            return False
+        name = self.ed_name.text().strip()
+        if not name:
+            QMessageBox.warning(self, "提示", "游戏名称不能为空。")
+            return False
+        self.store.update_game(
+            self._viewing_id,
+            name=name,
+            notes=self.ed_notes.toPlainText(),
+            summary=self.ed_summary.toPlainText(),
+        )
+        self._reload_list(select_id=self._viewing_id)
+        return True
+
+    def _on_new_game(self) -> None:
+        name, ok = QInputDialog.getText(self, "新建游戏记忆区", "请输入 Galgame 名称（如：千恋万花 / 命运石之门）：")
+        if not ok or not name.strip():
+            return
+        profile = self.store.create_game(name.strip())
+        self._reload_list(select_id=profile.id)
+
+    def _on_delete_game(self) -> None:
+        if not self._viewing_id:
+            return
+        g = self.store.get_game(self._viewing_id)
+        if not g:
+            return
+        ans = QMessageBox.question(
+            self,
+            "确认删除",
+            f"确定删除《{g.name}》的独立记忆区与所有历史时间线吗？",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        if not self.store.delete_game(self._viewing_id):
+            QMessageBox.information(self, "提示", "至少需要保留 1 个游戏档案。")
+            return
+        remaining = self.store.list_games()
+        next_id = remaining[0].id
+        if self.current_game_id == self._viewing_id:
+            self.current_game_id = next_id
+            self.game_selected.emit(next_id)
+        self._reload_list(select_id=next_id)
+
+    def _on_clear_events(self) -> None:
+        if not self._viewing_id:
+            return
+        ans = QMessageBox.question(
+            self,
+            "确认清空",
+            "清空本作的历史时间线记录（保留长期记忆摘要与划区设置）？",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.store.clear_events(self._viewing_id)
+        if self._viewing_id == self.director.current_game_id:
+            self.director.switch_game(self._viewing_id)
+        self._reload_list(select_id=self._viewing_id)
+
+    def _on_ai_summarize(self) -> None:
+        if not self._viewing_id:
+            return
+        self._save_current()
+        target_id = self._viewing_id
+        self.btn_summarize.setEnabled(False)
+        self.btn_summarize.setText("正在提炼中…")
+
+        def _worker() -> None:
+            try:
+                old_id = self.director.current_game_id
+                if target_id != old_id:
+                    self.director.switch_game(target_id)
+                summary = self.director.summarize_current_game()
+                if target_id != old_id:
+                    self.director.switch_game(old_id)
+                self._sig_summary_done.emit(summary, "")
+            except Exception as exc:
+                self._sig_summary_done.emit("", str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_summary_done(self, summary: str, err: str) -> None:
+        self.btn_summarize.setEnabled(True)
+        self.btn_summarize.setText("AI 提炼近期剧情")
+        if err:
+            QMessageBox.warning(self, "提炼失败", err)
+            return
+        if summary:
+            self.ed_summary.setPlainText(summary)
+        else:
+            QMessageBox.information(self, "提示", "这部游戏还没有足够的对话记录可供提炼。")
+
+    def _switch_and_close(self) -> None:
+        if not self._save_current() or not self._viewing_id:
+            return
+        self.current_game_id = self._viewing_id
+        self.game_selected.emit(self._viewing_id)
         self.accept()

@@ -27,6 +27,7 @@ def main() -> int:
         from core.config import ConfigManager
         from core.director import ChatDirector
         from core.dsh_memory import DshMemoryBridge
+        from core.game_memory import GameMemoryStore
         from core.llm_client import OpenAICompatClient
         from core.personas import PersonaStore
         from ui.overlay_window import CompanionOverlayWindow
@@ -36,6 +37,10 @@ def main() -> int:
         memory_bridge = DshMemoryBridge(
             override_dir=str(config.get("dsh_memory", "data_dir", default=""))
         )
+        game_memory = GameMemoryStore()
+        current_game_id = str(config.get("current_game", default="default_game") or "default_game")
+        game_memory.ensure_game(current_game_id)
+
         llm_client = OpenAICompatClient(
             base_url=str(config.get("llm", "base_url", default="https://api.openai.com/v1")),
             api_key=str(config.get("llm", "api_key", default="")),
@@ -48,6 +53,8 @@ def main() -> int:
             llm_client=llm_client,
             persona_store=persona_store,
             memory_bridge=memory_bridge,
+            game_memory=game_memory,
+            current_game_id=current_game_id,
             active_persona_ids=list(config.get("active_personas", default=["ah_tian"])),
             buffer_lines=int(config.get("director", "buffer_lines", default=3)),
             max_wait_sec=float(config.get("director", "max_wait_sec", default=10)),
@@ -63,6 +70,7 @@ def main() -> int:
             config=config,
             persona_store=persona_store,
             memory_bridge=memory_bridge,
+            game_memory=game_memory,
             director=director,
         )
         holder["win"] = win

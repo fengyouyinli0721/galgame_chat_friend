@@ -8,6 +8,7 @@ import time
 from typing import Callable
 
 from .dsh_memory import DshMemoryBridge
+from .game_memory import GameMemoryStore, GameProfile
 from .llm_client import OpenAICompatClient, parse_json_payload
 from .personas import Persona, PersonaStore
 
@@ -42,6 +43,8 @@ class ChatDirector:
         llm_client: OpenAICompatClient,
         persona_store: PersonaStore,
         memory_bridge: DshMemoryBridge,
+        game_memory: GameMemoryStore | None = None,
+        current_game_id: str = "default_game",
         active_persona_ids: list[str] | None = None,
         buffer_lines: int = 3,
         max_wait_sec: float = 10.0,
@@ -52,6 +55,7 @@ class ChatDirector:
         self.llm = llm_client
         self.persona_store = persona_store
         self.memory_bridge = memory_bridge
+        self.game_memory = game_memory
 
         self.active_persona_ids: list[str] = list(active_persona_ids or ["ah_tian"])
         self.buffer_lines = max(1, int(buffer_lines))
@@ -60,10 +64,94 @@ class ChatDirector:
         self.anti_spoiler = bool(anti_spoiler)
         self.max_memory_items = max(1, int(max_memory_items))
 
+        self.current_game_id: str = current_game_id or "default_game"
         self.timeline: deque[TimelineEvent] = deque(maxlen=40)
         self._pending_game_lines: list[str] = []
         self._last_auto_trigger_at: float = 0.0
         self._last_user_chat_at: float = 0.0
+
+        if self.game_memory is not None:
+            self.switch_game(self.current_game_id)
+
+    def switch_game(self, game_id: str) -> GameProfile | None:
+        """切换到指定游戏的独立记忆区：清空内存缓冲并载入该游戏专属历史时间线，绝不串戏。"""
+        gid = (game_id or "").strip() or "default_game"
+        self.current_game_id = gid
+        self.timeline.clear()
+        self._pending_game_lines.clear()
+        self._last_auto_trigger_at = 0.0
+        self._last_user_chat_at = 0.0
+
+        if self.game_memory is None:
+            return None
+
+        profile = self.game_memory.ensure_game(gid)
+        recent = self.game_memory.get_recent_events(gid, limit=40)
+        for ev in recent:
+            self.timeline.append(
+                TimelineEvent(
+                    kind=ev.kind,
+                    speaker=ev.speaker,
+                    text=ev.text,
+                    target=ev.target,
+                    timestamp=ev.created_at,
+                )
+            )
+        return profile
+
+    def _append_timeline(self, event: TimelineEvent) -> None:
+        self.timeline.append(event)
+        if self.game_memory is not None:
+            self.game_memory.append_event(
+                game_id=self.current_game_id,
+                kind=event.kind,
+                speaker=event.speaker,
+                text=event.text,
+                target=event.target,
+            )
+
+    def summarize_current_game(self) -> str:
+        """调用 LLM 将当前游戏的近期剧情与玩家观点提炼沉淀到本作专属长期记忆区。"""
+        if self.game_memory is None:
+            return ""
+        profile = self.game_memory.ensure_game(self.current_game_id)
+        recent = self.game_memory.get_recent_events(self.current_game_id, limit=50)
+        if not recent:
+            return profile.summary
+
+        lines: list[str] = []
+        for ev in recent:
+            if ev.kind == "game":
+                lines.append(f"[游戏台词] {ev.text}")
+            elif ev.kind == "user":
+                lines.append(f"[玩家] {ev.text}")
+            else:
+                lines.append(f"[{ev.speaker}] {ev.text}")
+
+        existing = profile.summary.strip() or "（暂无历史摘要）"
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是 Galgame 剧情记忆整理助手。请根据【已有剧情记忆】和【最新记录】，"
+                    "合并提炼出一份简洁清晰、按要点排列的中文长期记忆（200~350字以内），"
+                    "包含：1) 已推进的关键剧情节点；2) 主要登场角色印象与关系；"
+                    "3) 未解伏笔与玩家的猜测/Flag。严禁剧透记录之外的任何原作信息。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"【游戏档案】《{profile.name}》\n\n"
+                    f"【已有剧情记忆】\n{existing}\n\n"
+                    f"【最新时间线记录】\n" + "\n".join(lines)
+                ),
+            },
+        ]
+        new_summary = self.llm.chat_completion(messages).strip()
+        if new_summary:
+            self.game_memory.update_game(self.current_game_id, summary=new_summary)
+        return new_summary
 
     def get_active_personas(self) -> list[Persona]:
         return self.persona_store.get_active(self.active_persona_ids)
@@ -78,7 +166,7 @@ class ChatDirector:
         if not cleaned:
             return []
         ts = time.monotonic() if now is None else now
-        self.timeline.append(TimelineEvent(kind="game", speaker="游戏", text=cleaned, timestamp=ts))
+        self._append_timeline(TimelineEvent(kind="game", speaker="游戏", text=cleaned, timestamp=ts))
         self._pending_game_lines.append(cleaned)
 
         # 对话保护期内（玩家刚和 AI 聊过），先攒着不抢话
@@ -114,7 +202,7 @@ class ChatDirector:
         raw = self.llm.chat_completion(messages)
         replies = self._parse_replies(raw, personas)
         for rep in replies:
-            self.timeline.append(
+            self._append_timeline(
                 TimelineEvent(kind="ai", speaker=rep.persona_name, text=rep.text, timestamp=ts)
             )
         return replies
@@ -160,7 +248,7 @@ class ChatDirector:
 
         targets, clean_body = self.resolve_user_target(raw_text, selected_target_id)
         target_label = targets[0].name if len(targets) == 1 else "全员"
-        self.timeline.append(
+        self._append_timeline(
             TimelineEvent(
                 kind="user",
                 speaker="你",
@@ -178,7 +266,7 @@ class ChatDirector:
         raw = self.llm.chat_completion(messages)
         replies = self._parse_replies(raw, targets)
         for rep in replies:
-            self.timeline.append(
+            self._append_timeline(
                 TimelineEvent(kind="ai", speaker=rep.persona_name, text=rep.text, timestamp=ts)
             )
         return replies
@@ -209,6 +297,13 @@ class ChatDirector:
             else ""
         )
 
+        game_mem_text = (
+            self.game_memory.format_game_memory_block(self.current_game_id)
+            if self.game_memory is not None
+            else ""
+        )
+        game_mem_section = f"\n【当前游戏独立记忆区（与其他游戏完全隔离）】\n{game_mem_text}\n" if game_mem_text else ""
+
         if is_single:
             p = personas[0]
             mem_text = self._resolve_persona_memory(p)
@@ -218,6 +313,7 @@ class ChatDirector:
                 f"你现在扮演用户的 Galgame 陪玩搭子「{p.name}」（标签：{p.tag}）。\n"
                 f"【人设】\n{p.persona}\n"
                 f"{mem_section}"
+                f"{game_mem_section}"
                 f"【回复要求】\n{style_rule}\n"
                 f"{anti_spoiler_rule}\n"
                 "直接输出你要发在悬浮留言窗里的自然口语回复文本，不要加角色名前缀，不要使用 Markdown 标题。"
@@ -236,7 +332,8 @@ class ChatDirector:
                 "你是一个 Galgame 陪玩小群的导演，需要以以下多位性格迥异的搭子身份发表简短留言，"
                 "可以互相接梗或各抒己见：\n"
                 + "\n".join(persona_blocks)
-                + f"\n\n{anti_spoiler_rule}\n"
+                + f"{game_mem_section}"
+                + f"\n{anti_spoiler_rule}\n"
                 "请严格输出 JSON 数组，每个元素格式为："
                 '{"id": "角色id", "text": "留言内容", "delay_ms": 0}。'
                 "delay_ms 可设为 0、900、1800 营造错峰发言感。不要输出 JSON 以外的解释文字。"
