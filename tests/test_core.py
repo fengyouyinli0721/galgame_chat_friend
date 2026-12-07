@@ -395,5 +395,86 @@ class ProviderRoutingTests(unittest.TestCase):
         self.assertIn("a.example", text)
 
 
+class CaptureDetectionTests(unittest.TestCase):
+    """帧差判定：字变了要能触发，打字机不能被误判成 Skip。"""
+
+    @staticmethod
+    def _dialog_frame(glyph_shift: int = 0):
+        from PIL import Image, ImageDraw
+
+        img = Image.new("RGB", (1000, 250), (12, 14, 22))
+        draw = ImageDraw.Draw(img)
+        # 模拟一行中文：8 个字，每个字用 3 条细横线近似笔画（覆盖率接近真实文字）
+        for i in range(8):
+            x = 80 + i * 100 + glyph_shift
+            for row in range(3):
+                y = 172 + row * 10
+                draw.rectangle([x, y, x + 40, y + 4], fill=(240, 240, 240))
+        return img
+
+    def test_identical_frames_are_quiet(self) -> None:
+        from core.capture import classify_frame_change, frame_delta, to_change_view
+
+        view = to_change_view(self._dialog_frame())
+        ratio, mean_diff = frame_delta(view, view)
+        self.assertEqual(ratio, 0.0)
+        self.assertEqual(mean_diff, 0.0)
+        changed, big = classify_frame_change(ratio, mean_diff, 0.002, 0.08)
+        self.assertFalse(changed)
+        self.assertFalse(big)
+
+    def test_text_line_swap_triggers_but_is_not_skip_signal(self) -> None:
+        from core.capture import classify_frame_change, frame_delta, to_change_view
+
+        view_a = to_change_view(self._dialog_frame(0))
+        view_b = to_change_view(self._dialog_frame(50))
+        ratio, mean_diff = frame_delta(view_a, view_b)
+        self.assertGreater(ratio, 0.002, f"一行字变化应有足够占比，实际 {ratio:.4f}")
+        changed, big = classify_frame_change(ratio, mean_diff, 0.002, 0.08)
+        self.assertTrue(changed, "换了一句必须触发 OCR")
+        self.assertFalse(big, "单行变化不能算快进信号，否则打字机全程静默")
+
+    def test_full_screen_flip_counts_as_big_change(self) -> None:
+        from PIL import ImageOps
+
+        from core.capture import classify_frame_change, frame_delta, to_change_view
+
+        frame = self._dialog_frame()
+        view_a = to_change_view(frame)
+        view_b = to_change_view(ImageOps.invert(frame))
+        ratio, mean_diff = frame_delta(view_a, view_b)
+        changed, big = classify_frame_change(ratio, mean_diff, 0.002, 0.08)
+        self.assertTrue(changed)
+        self.assertTrue(big, "整屏翻转应进入快进判定")
+
+    def test_skip_detector_ignores_typewriter_but_catches_burst(self) -> None:
+        from core.capture import SkipDetector
+
+        # 打字机：20 次小变化（只算 changed，不算 big）
+        typo = SkipDetector()
+        for i in range(20):
+            skipping, _ = typo.update(changed=False, ctrl_down=False, now=i * 0.3)
+            self.assertFalse(skipping, "逐字出字不应被判成快进")
+
+        # 连点翻页：1.5 秒内 4 次整屏变化
+        burst = SkipDetector()
+        states = []
+        for i in range(6):
+            skipping, _ = burst.update(changed=True, ctrl_down=False, now=i * 0.35)
+            states.append(skipping)
+        self.assertTrue(states[-1], "高频整屏翻页应触发快进静默")
+
+    def test_sensitivity_lowers_threshold(self) -> None:
+        from core.capture import ScreenOcrCaptureWorker
+
+        worker = ScreenOcrCaptureWorker(on_text=lambda _t: None, sensitivity=1.0)
+        base = worker.change_ratio
+        worker.set_sensitivity(2.0)
+        self.assertAlmostEqual(worker.change_ratio, base / 2, places=6)
+        worker.set_sensitivity(0.5)
+        self.assertAlmostEqual(worker.change_ratio, base * 2, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()
+

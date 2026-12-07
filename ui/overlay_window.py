@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, Qt, QTimer, Signal
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -110,6 +110,8 @@ class CompanionOverlayWindow(QWidget):
             poll_interval_ms=int(config.get("capture", "poll_interval_ms", default=300)),
             stable_ms=int(config.get("capture", "stable_ms", default=500)),
             ignore_skip=bool(config.get("capture", "ignore_skip", default=True)),
+            sensitivity=float(config.get("capture", "sensitivity", default=1.0)),
+            debug=bool(config.get("capture", "debug", default=False)),
         )
 
         # 剪贴板轮询定时器
@@ -717,6 +719,7 @@ class CompanionOverlayWindow(QWidget):
             width,
             height,
         )
+        self._avoid_capture_region()
         self.lbl_status.setText("捕获中 · 迷你模式（按 Win 或双击展开）")
         self.pulse_dot.set_state("#34D399", pulsing=True)
 
@@ -745,6 +748,38 @@ class CompanionOverlayWindow(QWidget):
         if reason == "windows_key":
             self.append_system_message("已按 Windows 键展开完整留言窗。")
         self.raise_()
+
+    def _avoid_capture_region(self) -> None:
+        """别让留言窗自己压住被识别的对话框，否则 OCR 会把窗里的字也读进去。"""
+        region = getattr(self.ocr_worker, "region", None)
+        if not region or len(region) != 4:
+            return
+        rx, ry, rw, rh = (int(v) for v in region)
+        area = QRect(rx, ry, rw, rh)
+        geo = self.frameGeometry()
+        if not geo.intersects(area):
+            return
+
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else area
+        gap = 12
+        candidates = [
+            (geo.x(), ry - geo.height() - gap),   # 选区上方
+            (rx - geo.width() - gap, geo.y()),    # 选区左侧
+            (rx + rw + gap, geo.y()),             # 选区右侧
+            (geo.x(), ry + rh + gap),             # 选区下方
+            (avail.x() + avail.width() - geo.width() - 24, avail.y() + 24),
+        ]
+        for x, y in candidates:
+            if x < avail.x() - 4 or y < avail.y() - 4:
+                continue
+            if x + geo.width() > avail.x() + avail.width() + 4:
+                continue
+            if y + geo.height() > avail.y() + avail.height() + 4:
+                continue
+            if not QRect(x, y, geo.width(), geo.height()).intersects(area):
+                self.move(x, y)
+                return
 
     def _on_llm_switch(self, name: str, reason: str) -> None:
         """某条渠道超时/失败后自动切到下一条时的可见提示。"""
@@ -903,6 +938,7 @@ class CompanionOverlayWindow(QWidget):
             self.ocr_worker.start()
             self.btn_capture.setText("停止捕获")
             self._maybe_auto_compact()
+            self._avoid_capture_region()
         else:
             self.append_system_message(
                 f"已保存对话框区域：({x}, {y}, {w}×{h})。\n"
@@ -953,6 +989,7 @@ class CompanionOverlayWindow(QWidget):
             self.ocr_worker.start()
             self.btn_capture.setText("停止捕获")
             self._maybe_auto_compact()
+            self._avoid_capture_region()
             self._set_idle_status()
 
     def _on_skip_state_changed(self, skipping: bool) -> None:
@@ -1075,6 +1112,8 @@ class CompanionOverlayWindow(QWidget):
             self.director.anti_spoiler = bool(self.config.get("director", "anti_spoiler", default=True))
             self.director.nsfw_mode = str(self.config.get("director", "nsfw_mode", default="mute"))
             self.ocr_worker.set_ignore_skip(bool(self.config.get("capture", "ignore_skip", default=True)))
+            self.ocr_worker.set_sensitivity(float(self.config.get("capture", "sensitivity", default=1.0)))
+            self.ocr_worker.debug = bool(self.config.get("capture", "debug", default=False))
             self.memory_bridge.set_data_dir(str(self.config.get("dsh_memory", "data_dir", default="")))
             channels = getattr(self.director.llm, "describe", lambda: "")()
             self.append_system_message(

@@ -328,6 +328,15 @@ class SettingsDialog(QDialog):
         self.chk_ignore_skip = QCheckBox("按 Ctrl 或游戏 Skip 快进时自动静默不读")
         self.chk_ignore_skip.setChecked(bool(self.config.get("capture", "ignore_skip", default=True)))
 
+        self.sp_sensitivity = QDoubleSpinBox()
+        self.sp_sensitivity.setRange(0.5, 3.0)
+        self.sp_sensitivity.setSingleStep(0.1)
+        self.sp_sensitivity.setValue(float(self.config.get("capture", "sensitivity", default=1.0)))
+        self.sp_sensitivity.setToolTip("越高越容易判定“这一句变了”；一个字都没触发时先调高")
+
+        self.chk_debug_capture = QCheckBox("状态栏显示画面变化率（排查“为什么没触发”）")
+        self.chk_debug_capture.setChecked(bool(self.config.get("capture", "debug", default=False)))
+
         self.chk_compact = QCheckBox("开始捕获后自动收起成迷你透明窗（按 Win 键展开）")
         self.chk_compact.setChecked(bool(self.config.get("window", "auto_compact", default=True)))
 
@@ -349,6 +358,8 @@ class SettingsDialog(QDialog):
         form.addRow("温度：", self.sp_temp)
         form.addRow("捕获模式：", self.cmb_capture_mode)
         form.addRow("快进保护：", self.chk_ignore_skip)
+        form.addRow("捕获灵敏度：", self.sp_sensitivity)
+        form.addRow("", self.chk_debug_capture)
         form.addRow("", self.chk_compact)
         form.addRow("攒几句自动吐槽：", self.sp_buffer_lines)
         form.addRow("聊天保护期(秒)：", self.sp_cooldown)
@@ -491,6 +502,8 @@ class SettingsDialog(QDialog):
         self.config.set("llm", "providers", value=self._collect_providers())
         self.config.set("capture", "mode", value=self.cmb_capture_mode.currentData())
         self.config.set("capture", "ignore_skip", value=self.chk_ignore_skip.isChecked())
+        self.config.set("capture", "sensitivity", value=self.sp_sensitivity.value())
+        self.config.set("capture", "debug", value=self.chk_debug_capture.isChecked())
         self.config.set("window", "auto_compact", value=self.chk_compact.isChecked())
         self.config.set("director", "buffer_lines", value=self.sp_buffer_lines.value())
         self.config.set("director", "chat_cooldown_sec", value=self.sp_cooldown.value())

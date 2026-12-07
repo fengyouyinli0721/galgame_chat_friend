@@ -37,6 +37,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stable_ms": 500,
         "region": None,
         "ignore_skip": True,
+        # 越高越容易把“这一句变了”判定出来（0.2 ~ 3.0）
+        "sensitivity": 1.0,
+        # 在状态栏实时显示画面变化率，便于排查“为什么没触发”
+        "debug": False,
     },
     "director": {
         "buffer_lines": 3,
