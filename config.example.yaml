@@ -10,6 +10,19 @@ llm:
   temperature: 0.85
   max_tokens: 512
   timeout_sec: 30
+  # 备用渠道：主渠道超时 / 连不上 / 限流 / 5xx 时按顺序自动切换，
+  # 成功后优先使用最近成功的那条（下次不再先踩超时渠道）。
+  providers:
+    # - name: "备用-GINKA"
+    #   base_url: "https://api.ginka.cloud/v1"
+    #   api_key: "sk-xxxx"
+    #   model: "gemini-4-neon"
+    #   enabled: true
+    # - name: "备用-DeepSeek"
+    #   base_url: "https://api.deepseek.com/v1"
+    #   api_key: "sk-yyyy"
+    #   model: "deepseek-chat"
+    #   enabled: true
 
 # 当前启用的 AI 搭子 ID 列表（默认仅 1 人陪玩；可随时在界面勾选扩充到多人）
 active_personas:
@@ -49,3 +62,5 @@ window:
   opacity: 0.88            # 整体背景透明度 (0.15 ~ 1.0)
   font_size: 13
   always_on_top: true
+  # 开始捕获后自动收起成迷你透明窗（只留搭子留言 + 输入框），按 Win 键或双击展开
+  auto_compact: true

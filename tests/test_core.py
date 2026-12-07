@@ -257,5 +257,143 @@ class CoreLogicTests(unittest.TestCase):
         self.assertIn("回避", fallback[0].text)
 
 
+class _FakeResponse:
+    def __init__(self, status_code: int, text: str = "", payload: dict | None = None) -> None:
+        self.status_code = status_code
+        self.text = text
+        self._payload = payload or {}
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class _FakeHttpxClient:
+    """按 URL 模拟超时 / 5xx / 正常响应，用来验证多渠道路由。"""
+
+    behaviour: dict[str, str] = {}
+    calls: list[str] = []
+
+    def __init__(self, timeout=None) -> None:
+        self.timeout = timeout
+
+    def __enter__(self) -> "_FakeHttpxClient":
+        return self
+
+    def __exit__(self, *_exc) -> bool:
+        return False
+
+    def post(self, url: str, headers=None, json=None) -> _FakeResponse:  # noqa: A002
+        type(self).calls.append(url)
+        mode = type(self).behaviour.get(url, "ok")
+        if mode == "timeout":
+            import httpx
+
+            raise httpx.TimeoutException("模拟超时")
+        if mode == "5xx":
+            return _FakeResponse(503, "busy")
+        return _FakeResponse(
+            200, "", {"choices": [{"message": {"content": f"来自 {url}"}}]}
+        )
+
+
+class ProviderRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        _FakeHttpxClient.calls = []
+        _FakeHttpxClient.behaviour = {}
+
+    def _client(self, providers: list[dict], on_switch=None):
+        from core.llm_client import MultiProviderClient, providers_from_config
+
+        cfg = {"temperature": 0.85, "max_tokens": 128, "timeout_sec": 5}
+        parsed = providers_from_config({**cfg, **providers})
+        return MultiProviderClient(parsed, timeout_sec=5, on_switch=on_switch)
+
+    def test_providers_from_config_primary_plus_backup(self) -> None:
+        from core.llm_client import providers_from_config
+
+        providers = providers_from_config(
+            {
+                "base_url": "https://a.example/v1",
+                "api_key": "k1",
+                "model": "m1",
+                "providers": [
+                    {"name": "备用", "base_url": "https://b.example/v1", "api_key": "k2", "model": "m2"},
+                    {"name": "空的", "base_url": "", "api_key": "", "model": ""},
+                    {  # 与主渠道重复，应被去重
+                        "name": "重复",
+                        "base_url": "https://a.example/v1/",
+                        "api_key": "k1",
+                        "model": "m1",
+                    },
+                ],
+            }
+        )
+        self.assertEqual([p.name for p in providers], ["主渠道", "备用"])
+
+    def test_timeout_switches_to_backup(self) -> None:
+        from unittest import mock
+
+        switched: list[tuple[str, str]] = []
+        client = self._client(
+            {
+                "base_url": "https://a.example/v1",
+                "api_key": "k1",
+                "model": "m1",
+                "providers": [
+                    {"name": "备用B", "base_url": "https://b.example/v1", "api_key": "k2", "model": "m2"}
+                ],
+            },
+            on_switch=lambda name, reason: switched.append((name, reason)),
+        )
+        _FakeHttpxClient.behaviour = {"https://a.example/v1/chat/completions": "timeout"}
+
+        with mock.patch("core.llm_client.httpx.Client", _FakeHttpxClient):
+            text = client.chat_completion([{"role": "user", "content": "hi"}])
+
+        self.assertIn("b.example", text)
+        self.assertEqual(client.active_name, "备用B")
+        self.assertTrue(switched and switched[0][0] == "备用B")
+
+        # 粘性：下次直接从备用 B 开始，不再先踩超时的 A
+        _FakeHttpxClient.calls = []
+        with mock.patch("core.llm_client.httpx.Client", _FakeHttpxClient):
+            client.chat_completion([{"role": "user", "content": "again"}])
+        self.assertEqual(_FakeHttpxClient.calls, ["https://b.example/v1/chat/completions"])
+
+    def test_all_providers_fail_raises(self) -> None:
+        from unittest import mock
+
+        client = self._client(
+            {
+                "base_url": "https://a.example/v1",
+                "api_key": "k1",
+                "model": "m1",
+                "providers": [
+                    {"name": "备用B", "base_url": "https://b.example/v1", "api_key": "k2", "model": "m2"}
+                ],
+            }
+        )
+        _FakeHttpxClient.behaviour = {
+            "https://a.example/v1/chat/completions": "timeout",
+            "https://b.example/v1/chat/completions": "5xx",
+        }
+        with mock.patch("core.llm_client.httpx.Client", _FakeHttpxClient):
+            with self.assertRaises(LLMError) as ctx:
+                client.chat_completion([{"role": "user", "content": "hi"}])
+        self.assertIn("所有渠道都失败了", str(ctx.exception))
+        self.assertIn("超时", str(ctx.exception))
+
+    def test_single_provider_still_works(self) -> None:
+        from unittest import mock
+
+        client = self._client(
+            {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1", "providers": []}
+        )
+        self.assertTrue(client.is_configured())
+        with mock.patch("core.llm_client.httpx.Client", _FakeHttpxClient):
+            text = client.chat_completion([{"role": "user", "content": "hi"}])
+        self.assertIn("a.example", text)
+
+
 if __name__ == "__main__":
     unittest.main()

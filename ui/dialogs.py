@@ -5,6 +5,7 @@ import threading
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -29,6 +33,7 @@ from core.config import ConfigManager
 from core.director import ChatDirector
 from core.dsh_memory import DshMemoryBridge
 from core.game_memory import GameMemoryStore
+from core.llm_client import LLMProvider, OpenAICompatClient
 from core.personas import Persona, PersonaStore, slugify_persona_id
 
 
@@ -271,15 +276,19 @@ class PersonaEditorDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """LLM 接口、DSH 记忆目录与捕获/节流设置弹窗。"""
+    """LLM 多渠道（主渠道 + 备用渠道自动切换）、DSH 记忆目录与捕获/节流设置弹窗。"""
+
+    _sig_test_done = Signal(str)
 
     def __init__(self, config: ConfigManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("连接与陪玩设置")
-        self.resize(500, 420)
+        self.resize(660, 620)
         self.config = config
         self._build_ui()
+        self._sig_test_done.connect(self._on_test_done)
 
+    # ---------- UI ----------
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -293,6 +302,11 @@ class SettingsDialog(QDialog):
         self.sp_temp.setRange(0.0, 2.0)
         self.sp_temp.setSingleStep(0.05)
         self.sp_temp.setValue(float(self.config.get("llm", "temperature", default=0.85)))
+
+        self.sp_timeout = QSpinBox()
+        self.sp_timeout.setRange(5, 300)
+        self.sp_timeout.setSuffix(" 秒")
+        self.sp_timeout.setValue(int(self.config.get("llm", "timeout_sec", default=30)))
 
         self.cmb_capture_mode = QComboBox()
         self.cmb_capture_mode.addItem("屏幕 OCR（汉化 Galgame 推荐）", "ocr")
@@ -314,6 +328,9 @@ class SettingsDialog(QDialog):
         self.chk_ignore_skip = QCheckBox("按 Ctrl 或游戏 Skip 快进时自动静默不读")
         self.chk_ignore_skip.setChecked(bool(self.config.get("capture", "ignore_skip", default=True)))
 
+        self.chk_compact = QCheckBox("开始捕获后自动收起成迷你透明窗（按 Win 键展开）")
+        self.chk_compact.setChecked(bool(self.config.get("window", "auto_compact", default=True)))
+
         self.cmb_nsfw_mode = QComboBox()
         self.cmb_nsfw_mode.addItem("静默回避（不发给AI、不污染记忆，推荐）", "mute")
         self.cmb_nsfw_mode.addItem("脱敏占位（不传原文，仅记录“亲密互动”保连贯）", "sanitize")
@@ -325,12 +342,14 @@ class SettingsDialog(QDialog):
         self.ed_dsh_dir = QLineEdit(str(self.config.get("dsh_memory", "data_dir", default="")))
         self.ed_dsh_dir.setPlaceholderText("留空自动探测 ~/.dsh/gemini-memory")
 
-        form.addRow("API Base URL：", self.ed_base_url)
-        form.addRow("API Key：", self.ed_api_key)
-        form.addRow("模型名：", self.ed_model)
+        form.addRow("主渠道 Base URL：", self.ed_base_url)
+        form.addRow("主渠道 API Key：", self.ed_api_key)
+        form.addRow("主渠道模型名：", self.ed_model)
+        form.addRow("单次超时：", self.sp_timeout)
         form.addRow("温度：", self.sp_temp)
         form.addRow("捕获模式：", self.cmb_capture_mode)
         form.addRow("快进保护：", self.chk_ignore_skip)
+        form.addRow("", self.chk_compact)
         form.addRow("攒几句自动吐槽：", self.sp_buffer_lines)
         form.addRow("聊天保护期(秒)：", self.sp_cooldown)
         form.addRow("遇到 R18 内容：", self.cmb_nsfw_mode)
@@ -339,6 +358,40 @@ class SettingsDialog(QDialog):
 
         layout.addLayout(form)
 
+        # ---------- 备用渠道 ----------
+        layout.addWidget(
+            QLabel(
+                "备用渠道（主渠道超时 / 连不上 / 被限流 / 5xx 时，按表格顺序自动切换；成功后优先用它）："
+            )
+        )
+        self.tbl_providers = QTableWidget(0, 5)
+        self.tbl_providers.setHorizontalHeaderLabels(["启用", "名称", "Base URL", "模型", "API Key"])
+        header = self.tbl_providers.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.tbl_providers.verticalHeader().setVisible(False)
+        self.tbl_providers.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        layout.addWidget(self.tbl_providers, 1)
+
+        btn_row = QHBoxLayout()
+        btn_add = QPushButton("＋ 添加渠道")
+        btn_add.clicked.connect(lambda: self._add_provider_row({}))
+        btn_del = QPushButton("－ 删除选中")
+        btn_del.clicked.connect(self._remove_selected_provider)
+        btn_dup = QPushButton("复制选中")
+        btn_dup.clicked.connect(self._duplicate_selected_provider)
+        btn_test = QPushButton("测试选中")
+        btn_test.clicked.connect(self._test_selected_provider)
+        for b in (btn_add, btn_del, btn_dup, btn_test):
+            btn_row.addWidget(b)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+
+        self._load_providers()
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
@@ -346,13 +399,99 @@ class SettingsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    # ---------- 备用渠道表 ----------
+    def _load_providers(self) -> None:
+        self.tbl_providers.setRowCount(0)
+        for raw in self.config.get("llm", "providers", default=[]) or []:
+            if isinstance(raw, dict):
+                self._add_provider_row(raw)
+
+    def _add_provider_row(self, raw: dict) -> None:
+        row = self.tbl_providers.rowCount()
+        self.tbl_providers.insertRow(row)
+
+        chk_item = QTableWidgetItem("")
+        chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        chk_item.setCheckState(
+            Qt.CheckState.Checked if raw.get("enabled", True) else Qt.CheckState.Unchecked
+        )
+        self.tbl_providers.setItem(row, 0, chk_item)
+        self.tbl_providers.setItem(row, 1, QTableWidgetItem(str(raw.get("name") or f"渠道{row + 1}")))
+        self.tbl_providers.setItem(row, 2, QTableWidgetItem(str(raw.get("base_url") or "")))
+        self.tbl_providers.setItem(row, 3, QTableWidgetItem(str(raw.get("model") or "")))
+        self.tbl_providers.setItem(row, 4, QTableWidgetItem(str(raw.get("api_key") or "")))
+
+    def _remove_selected_provider(self) -> None:
+        rows = sorted({i.row() for i in self.tbl_providers.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.tbl_providers.removeRow(r)
+
+    def _duplicate_selected_provider(self) -> None:
+        rows = sorted({i.row() for i in self.tbl_providers.selectedIndexes()})
+        if not rows:
+            return
+        self._add_provider_row(self._row_to_dict(rows[0]))
+
+    def _row_to_dict(self, row: int) -> dict:
+        def cell(col: int) -> str:
+            item = self.tbl_providers.item(row, col)
+            return (item.text().strip() if item else "")
+
+        chk = self.tbl_providers.item(row, 0)
+        return {
+            "enabled": bool(chk and chk.checkState() == Qt.CheckState.Checked),
+            "name": cell(1) or f"渠道{row + 1}",
+            "base_url": cell(2),
+            "model": cell(3),
+            "api_key": cell(4),
+        }
+
+    def _collect_providers(self) -> list[dict]:
+        out: list[dict] = []
+        for row in range(self.tbl_providers.rowCount()):
+            data = self._row_to_dict(row)
+            if data["base_url"] and data["model"] and data["api_key"]:
+                out.append(data)
+        return out
+
+    def _test_selected_provider(self) -> None:
+        rows = sorted({i.row() for i in self.tbl_providers.selectedIndexes()})
+        if not rows:
+            QMessageBox.information(self, "测试渠道", "先在表格里选中一行要测试的渠道。")
+            return
+        data = self._row_to_dict(rows[0])
+        provider = LLMProvider.from_dict(data, rows[0])
+        self._sig_test_done.emit(f"正在测试「{provider.name}」…")
+
+        def _worker() -> None:
+            client = OpenAICompatClient(
+                base_url=provider.base_url,
+                api_key=provider.api_key,
+                model=provider.model,
+                timeout_sec=float(self.sp_timeout.value()),
+                name=provider.name,
+            )
+            ok, msg = client.probe()
+            prefix = "✅ 可用" if ok else "❌ 不可用"
+            self._sig_test_done.emit(f"{prefix}：「{provider.name}」 {msg}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_test_done(self, message: str) -> None:
+        QMessageBox.information(self, "测试渠道", message)
+
+    # ---------- 保存 ----------
     def _on_save(self) -> None:
+        self.config.set("llm", "name", value="主渠道")
         self.config.set("llm", "base_url", value=self.ed_base_url.text().strip())
         self.config.set("llm", "api_key", value=self.ed_api_key.text().strip())
         self.config.set("llm", "model", value=self.ed_model.text().strip())
         self.config.set("llm", "temperature", value=self.sp_temp.value())
+        self.config.set("llm", "timeout_sec", value=self.sp_timeout.value())
+        self.config.set("llm", "providers", value=self._collect_providers())
         self.config.set("capture", "mode", value=self.cmb_capture_mode.currentData())
         self.config.set("capture", "ignore_skip", value=self.chk_ignore_skip.isChecked())
+        self.config.set("window", "auto_compact", value=self.chk_compact.isChecked())
         self.config.set("director", "buffer_lines", value=self.sp_buffer_lines.value())
         self.config.set("director", "chat_cooldown_sec", value=self.sp_cooldown.value())
         self.config.set("director", "anti_spoiler", value=self.chk_anti_spoiler.isChecked())

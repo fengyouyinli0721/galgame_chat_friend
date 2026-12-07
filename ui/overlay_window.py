@@ -68,6 +68,7 @@ class CompanionOverlayWindow(QWidget):
     sig_typing_start = Signal(str, str)        # (who, accent_color)
     sig_typing_stop = Signal()
     sig_skip_changed = Signal(bool)            # True = 正在快进静默
+    sig_llm_switch = Signal(str, str)          # (切到的渠道名, 之前失败原因)
 
     def __init__(
         self,
@@ -133,6 +134,18 @@ class CompanionOverlayWindow(QWidget):
         self._topmost_timer.timeout.connect(self._ensure_win32_topmost)
 
         self._auto_start_after_pick = False
+
+        # 捕获迷你模式：开始捕获后收起成一条透明小窗，按 Windows 键或双击展开
+        self._compact = False
+        self._compact_saved_geometry = None
+        self._compact_hidden: list[QWidget] = []
+        self._compact_auto_hidden = True
+
+        # 渠道自动切换时给出可见提示（从工作线程出发，用信号回主线程）
+        try:
+            self.director.llm.on_switch = lambda name, reason: self.sig_llm_switch.emit(name, reason)
+        except Exception:
+            pass
 
         self._setup_window()
         self._build_ui()
@@ -237,8 +250,8 @@ class CompanionOverlayWindow(QWidget):
         # 1.5) 不同游戏独立记忆区快捷切换栏
         game_row = QHBoxLayout()
         game_row.setSpacing(5)
-        lbl_game = QLabel("记忆区")
-        lbl_game.setStyleSheet("color: rgba(255, 168, 198, 0.92); font-size: 11px; font-weight: 600;")
+        self.lbl_game = QLabel("记忆区")
+        self.lbl_game.setStyleSheet("color: rgba(255, 168, 198, 0.92); font-size: 11px; font-weight: 600;")
         self.cmb_game = QComboBox()
         self.cmb_game.setToolTip("切换不同 Galgame 的独立记忆区，剧情上下文与划区互不串戏")
         self.cmb_game.setStyleSheet(
@@ -254,7 +267,7 @@ class CompanionOverlayWindow(QWidget):
             """
         )
         self.btn_game_mem = self._make_small_btn("游戏记忆", "新建/管理不同游戏的独立记忆区、编辑备注与 AI 提炼剧情")
-        game_row.addWidget(lbl_game)
+        game_row.addWidget(self.lbl_game)
         game_row.addWidget(self.cmb_game, 1)
         game_row.addWidget(self.btn_game_mem)
         layout.addLayout(game_row)
@@ -266,8 +279,8 @@ class CompanionOverlayWindow(QWidget):
         self.lbl_status = QLabel("就绪 · 可直接对话")
         self.lbl_status.setStyleSheet("color: rgba(226, 232, 240, 0.85); font-size: 11px;")
 
-        lbl_op = QLabel("透明")
-        lbl_op.setStyleSheet("color: rgba(148, 163, 184, 0.8); font-size: 11px;")
+        self.lbl_op = QLabel("透明")
+        self.lbl_op.setStyleSheet("color: rgba(148, 163, 184, 0.8); font-size: 11px;")
         self.slider_opacity = QSlider(Qt.Orientation.Horizontal)
         self.slider_opacity.setRange(25, 230)
         self.slider_opacity.setValue(self._bg_alpha)
@@ -277,7 +290,7 @@ class CompanionOverlayWindow(QWidget):
 
         status_row.addWidget(self.pulse_dot)
         status_row.addWidget(self.lbl_status, 1)
-        status_row.addWidget(lbl_op)
+        status_row.addWidget(self.lbl_op)
         status_row.addWidget(self.slider_opacity)
         layout.addLayout(status_row)
 
@@ -368,6 +381,24 @@ class CompanionOverlayWindow(QWidget):
         layout.addLayout(input_row)
         self._apply_container_style()
 
+        # 迷你模式下要收起来的控件（只留状态条 + 留言 + 输入框）
+        self._compact_hidden = [
+            self.btn_region,
+            self.btn_capture,
+            self.btn_persona,
+            self.btn_lock,
+            self.btn_settings,
+            self.btn_help,
+            self.btn_hide,
+            self.lbl_title,
+            self.lbl_game,
+            self.cmb_game,
+            self.btn_game_mem,
+            self.lbl_op,
+            self.slider_opacity,
+            self.shimmer_bar,
+        ]
+
     def _make_small_btn(self, text: str, tooltip: str) -> QPushButton:
         btn = QPushButton(text)
         btn.setToolTip(tooltip)
@@ -416,6 +447,14 @@ class CompanionOverlayWindow(QWidget):
         act_show.triggered.connect(self._restore_window)
         menu.addAction(act_show)
 
+        self.act_compact = QAction("收起/展开迷你模式", self)
+        self.act_compact.triggered.connect(self.toggle_compact)
+        menu.addAction(self.act_compact)
+
+        act_capture = QAction("开始/停止捕获", self)
+        act_capture.triggered.connect(self._toggle_capture)
+        menu.addAction(act_capture)
+
         self.act_unlock = QAction("解除鼠标穿透", self)
         self.act_unlock.triggered.connect(lambda: self.set_click_through(False))
         menu.addAction(self.act_unlock)
@@ -454,6 +493,7 @@ class CompanionOverlayWindow(QWidget):
         self.sig_typing_start.connect(self._show_typing_card)
         self.sig_typing_stop.connect(self._hide_typing_card)
         self.sig_skip_changed.connect(self._on_skip_state_changed)
+        self.sig_llm_switch.connect(self._on_llm_switch)
 
     # ---------- 运作状态反馈 ----------
     def _set_idle_status(self) -> None:
@@ -505,11 +545,20 @@ class CompanionOverlayWindow(QWidget):
             self._drag_offset = None
             self._save_window_geometry()
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._compact and event.button() == Qt.MouseButton.LeftButton:
+            self.exit_compact_mode(reason="double_click")
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._save_window_geometry()
 
     def _save_window_geometry(self) -> None:
+        if self._compact:
+            return  # 迷你模式下不覆盖用户原来的完整窗尺寸
         geo = self.geometry()
         self.config.set("window", "x", value=geo.x())
         self.config.set("window", "y", value=geo.y())
@@ -599,14 +648,18 @@ class CompanionOverlayWindow(QWidget):
         )
 
     def _poll_windows_key(self) -> None:
-        if not self._click_through:
+        if not (self._click_through or self._compact):
             self._win_key_timer.stop()
             self._win_key_was_down = False
             return
         is_down = self._is_windows_key_down()
         if is_down and not self._win_key_was_down:
             self._win_key_was_down = True
-            self.set_click_through(False)
+            # 迷你捕获态：按 Win 直接展开回原桌面上的完整留言窗
+            if self._compact:
+                self.exit_compact_mode(reason="windows_key")
+            if self._click_through:
+                self.set_click_through(False)
             self.raise_()
         elif not is_down:
             self._win_key_was_down = False
@@ -632,6 +685,71 @@ class CompanionOverlayWindow(QWidget):
             self.btn_lock.setText("穿透")
             self.append_system_message("已解除鼠标穿透，可正常拖动、滚动与对话。")
             self._set_idle_status()
+
+    # ---------- 捕获迷你模式（收起成一条透明小窗，Win 键展开） ----------
+    def toggle_compact(self) -> None:
+        if self._compact:
+            self.exit_compact_mode(reason="manual")
+        else:
+            self.enter_compact_mode()
+
+    def _maybe_auto_compact(self) -> None:
+        """按设置决定是否在开始捕获时自动收起。"""
+        if bool(self.config.get("window", "auto_compact", default=True)):
+            self.enter_compact_mode()
+
+    def enter_compact_mode(self, silent: bool = False) -> None:
+        """开始捕获后收起：只留状态条 + 搭子留言 + 输入框，不挡游戏画面。"""
+        if self._compact:
+            return
+        self._compact = True
+        self._compact_saved_geometry = self.geometry()
+        for widget in self._compact_hidden:
+            widget.setVisible(False)
+
+        screen = QGuiApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else self.geometry()
+        width = min(420, max(320, self.width()))
+        height = 196
+        self.setGeometry(
+            avail.x() + avail.width() - width - 24,
+            avail.y() + avail.height() - height - 24,
+            width,
+            height,
+        )
+        self.lbl_status.setText("捕获中 · 迷你模式（按 Win 或双击展开）")
+        self.pulse_dot.set_state("#34D399", pulsing=True)
+
+        self._win_key_was_down = self._is_windows_key_down()
+        self._win_key_timer.start()
+        self.raise_()
+        if not silent:
+            self.append_system_message(
+                "已收起到迷你模式：只留这条透明小窗显示搭子的话和输入框，不再挡游戏。\n"
+                "按一下键盘 Windows 键（或双击小窗 / 托盘菜单「展开留言窗」）即可恢复完整界面。"
+            )
+
+    def exit_compact_mode(self, reason: str = "") -> None:
+        if not self._compact:
+            return
+        self._compact = False
+        for widget in self._compact_hidden:
+            widget.setVisible(True)
+        if self._compact_saved_geometry is not None:
+            self.setGeometry(self._compact_saved_geometry)
+            self._compact_saved_geometry = None
+        self._set_idle_status()
+        if not self._click_through:
+            self._win_key_timer.stop()
+            self._win_key_was_down = False
+        if reason == "windows_key":
+            self.append_system_message("已按 Windows 键展开完整留言窗。")
+        self.raise_()
+
+    def _on_llm_switch(self, name: str, reason: str) -> None:
+        """某条渠道超时/失败后自动切到下一条时的可见提示。"""
+        hint = f"（原因：{reason.split(' | ')[0][:60]}）" if reason else ""
+        self.append_system_message(f"LLM 渠道已自动切换到「{name}」{hint}")
 
     # ---------- 角色人数 & 目标切换 ----------
     def _refresh_persona_ui(self) -> None:
@@ -784,6 +902,7 @@ class CompanionOverlayWindow(QWidget):
             )
             self.ocr_worker.start()
             self.btn_capture.setText("停止捕获")
+            self._maybe_auto_compact()
         else:
             self.append_system_message(
                 f"已保存对话框区域：({x}, {y}, {w}×{h})。\n"
@@ -799,6 +918,7 @@ class CompanionOverlayWindow(QWidget):
                 self._clipboard_timer.stop()
                 self.btn_capture.setText("开始捕获")
                 self.append_system_message("已暂停剪贴板监听。")
+                self.exit_compact_mode(reason="capture_stop")
             else:
                 self._clipboard_watching = True
                 self._last_clipboard_text = QGuiApplication.clipboard().text().strip()
@@ -808,12 +928,14 @@ class CompanionOverlayWindow(QWidget):
                     "已开启剪贴板监听：在 Textractor / LunaTranslator 中开启“自动复制到剪贴板”，"
                     "推游戏时搭子就会自动收到新台词。"
                 )
+                self._maybe_auto_compact()
             self._set_idle_status()
             return
 
         if self.ocr_worker.is_running():
             self.ocr_worker.stop()
             self.btn_capture.setText("开始捕获")
+            self.exit_compact_mode(reason="capture_stop")
             self._set_idle_status()
         else:
             if not self.ocr_worker.region:
@@ -830,6 +952,7 @@ class CompanionOverlayWindow(QWidget):
             )
             self.ocr_worker.start()
             self.btn_capture.setText("停止捕获")
+            self._maybe_auto_compact()
             self._set_idle_status()
 
     def _on_skip_state_changed(self, skipping: bool) -> None:
@@ -945,21 +1068,18 @@ class CompanionOverlayWindow(QWidget):
     def _open_settings_dialog(self) -> None:
         dlg = SettingsDialog(self.config, parent=self)
         if dlg.exec():
-            self.director.llm.update(
-                base_url=str(self.config.get("llm", "base_url", default="")),
-                api_key=str(self.config.get("llm", "api_key", default="")),
-                model=str(self.config.get("llm", "model", default="gemini-2.5-flash")),
-                temperature=float(self.config.get("llm", "temperature", default=0.85)),
-                max_tokens=int(self.config.get("llm", "max_tokens", default=512)),
-                timeout_sec=float(self.config.get("llm", "timeout_sec", default=30)),
-            )
+            llm_cfg = self.config.get("llm", default={}) or {}
+            self.director.llm.update_from_config(llm_cfg)
             self.director.buffer_lines = int(self.config.get("director", "buffer_lines", default=3))
             self.director.chat_cooldown_sec = float(self.config.get("director", "chat_cooldown_sec", default=12))
             self.director.anti_spoiler = bool(self.config.get("director", "anti_spoiler", default=True))
             self.director.nsfw_mode = str(self.config.get("director", "nsfw_mode", default="mute"))
             self.ocr_worker.set_ignore_skip(bool(self.config.get("capture", "ignore_skip", default=True)))
             self.memory_bridge.set_data_dir(str(self.config.get("dsh_memory", "data_dir", default="")))
-            self.append_system_message("设置已保存并立即生效。")
+            channels = getattr(self.director.llm, "describe", lambda: "")()
+            self.append_system_message(
+                "设置已保存并立即生效。" + (f"当前渠道：{channels}（超时会自动切下一条）" if channels else "")
+            )
 
     # ---------- 托盘与退出 ----------
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -967,6 +1087,8 @@ class CompanionOverlayWindow(QWidget):
             self._restore_window()
 
     def _restore_window(self) -> None:
+        if self._compact:
+            self.exit_compact_mode(reason="tray")
         self.show_animated()
         self.raise_()
         self.activateWindow()
@@ -981,3 +1103,4 @@ class CompanionOverlayWindow(QWidget):
         self.config.save()
         self.tray.hide()
         QApplication.quit()
+

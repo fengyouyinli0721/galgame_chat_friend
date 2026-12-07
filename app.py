@@ -28,7 +28,7 @@ def main() -> int:
         from core.director import ChatDirector
         from core.dsh_memory import DshMemoryBridge
         from core.game_memory import GameMemoryStore
-        from core.llm_client import OpenAICompatClient
+        from core.llm_client import build_llm_client
         from core.personas import PersonaStore
         from ui.overlay_window import CompanionOverlayWindow
 
@@ -41,14 +41,8 @@ def main() -> int:
         current_game_id = str(config.get("current_game", default="default_game") or "default_game")
         game_memory.ensure_game(current_game_id)
 
-        llm_client = OpenAICompatClient(
-            base_url=str(config.get("llm", "base_url", default="https://api.openai.com/v1")),
-            api_key=str(config.get("llm", "api_key", default="")),
-            model=str(config.get("llm", "model", default="gemini-2.5-flash")),
-            temperature=float(config.get("llm", "temperature", default=0.85)),
-            max_tokens=int(config.get("llm", "max_tokens", default=512)),
-            timeout_sec=float(config.get("llm", "timeout_sec", default=30)),
-        )
+        # 多渠道路由：主渠道 + providers 备用渠道，超时自动切换
+        llm_client = build_llm_client(config.get("llm", default={}) or {})
         director = ChatDirector(
             llm_client=llm_client,
             persona_store=persona_store,

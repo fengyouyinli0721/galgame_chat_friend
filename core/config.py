@@ -15,12 +15,15 @@ DATA_DIR = PROJECT_ROOT / "data"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "llm": {
+        "name": "主渠道",
         "base_url": "https://api.openai.com/v1",
         "api_key": "",
         "model": "gemini-2.5-flash",
         "temperature": 0.85,
         "max_tokens": 512,
         "timeout_sec": 30,
+        # 备用渠道：任一条超时/断连/5xx 时自动切换
+        "providers": [],
     },
     "active_personas": ["ah_tian"],
     "current_game": "default_game",
@@ -50,6 +53,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "opacity": 0.88,
         "font_size": 13,
         "always_on_top": True,
+        # 开始捕获后自动收起成迷你透明窗（按 Win 键 / 双击展开）
+        "auto_compact": True,
     },
 }
 
