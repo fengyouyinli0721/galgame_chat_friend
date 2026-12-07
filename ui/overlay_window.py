@@ -25,7 +25,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.capture import ScreenOcrCaptureWorker, is_ctrl_key_down
+from core.capture import (
+    ScreenOcrCaptureWorker,
+    detect_dialogue_region,
+    is_ctrl_key_down,
+)
 from core.config import ConfigManager, PROJECT_ROOT
 from core.director import ChatDirector, ChatReply
 from core.dsh_memory import DshMemoryBridge
@@ -227,6 +231,10 @@ class CompanionOverlayWindow(QWidget):
             "划区",
             "【第1步】先打开 Galgame 露出对话框，点击后按住鼠标左键框选【角色名+台词】区域，松手即保存（右键/ESC取消）",
         )
+        self.btn_auto_region = self._make_small_btn(
+            "自动",
+            "自动识别屏幕底部的对话框并直接开跑（游戏窗口移动过、换了分辨率、或不想手动拉框时用这个）",
+        )
         self.btn_capture = self._make_small_btn(
             "开始捕获",
             "【第2步】开启/暂停自动读取游戏台词（OCR模式会自动识别框选区新台词；也可在「设置」切剪贴板模式）",
@@ -239,6 +247,7 @@ class CompanionOverlayWindow(QWidget):
 
         for btn in (
             self.btn_region,
+            self.btn_auto_region,
             self.btn_capture,
             self.btn_persona,
             self.btn_lock,
@@ -386,6 +395,7 @@ class CompanionOverlayWindow(QWidget):
         # 迷你模式下要收起来的控件（只留状态条 + 留言 + 输入框）
         self._compact_hidden = [
             self.btn_region,
+            self.btn_auto_region,
             self.btn_capture,
             self.btn_persona,
             self.btn_lock,
@@ -477,6 +487,7 @@ class CompanionOverlayWindow(QWidget):
 
     def _connect_signals(self) -> None:
         self.btn_region.clicked.connect(lambda: self._start_region_picker(auto_start=False))
+        self.btn_auto_region.clicked.connect(self._auto_detect_region)
         self.btn_capture.clicked.connect(self._toggle_capture)
         self.btn_persona.clicked.connect(self._open_persona_dialog)
         self.btn_game_mem.clicked.connect(self._open_game_memory_dialog)
@@ -924,15 +935,51 @@ class CompanionOverlayWindow(QWidget):
         self._auto_start_after_pick = False
         self._set_idle_status()
 
-    def _on_region_selected(self, x: int, y: int, w: int, h: int) -> None:
+    def _auto_detect_region(self) -> None:
+        """整屏 OCR 一次，自动框出屏幕底部的对话框并直接开始捕获。"""
+        try:
+            import mss  # type: ignore
+            from PIL import Image  # type: ignore
+        except Exception as exc:  # noqa: BLE001
+            self.append_system_message(f"缺少截屏依赖 mss/Pillow：{exc}")
+            return
+
+        self.lbl_status.setText("正在自动识别对话框…（首次加载 OCR 模型要几秒）")
+        QApplication.processEvents()
+        try:
+            with mss.mss() as sct:
+                mon = sct.monitors[1]
+                shot = sct.grab(mon)
+                img = Image.frombytes("RGB", shot.size, shot.rgb)
+            boxes = self.ocr_worker._ocr.recognize_boxes(img)
+            region = detect_dialogue_region(boxes, img.width, img.height)
+        except Exception as exc:  # noqa: BLE001
+            self.append_system_message(f"自动识别失败：{exc}")
+            self._set_idle_status()
+            return
+
+        if not region:
+            self.append_system_message(
+                "屏幕下半部分没找到成片的文字。确认游戏正显示着台词再点一次「自动」；"
+                "还不行就用「划区」手动框住角色名+台词。"
+            )
+            self._set_idle_status()
+            return
+
+        self._auto_start_after_pick = True
+        self._on_region_selected(*region, auto=True)
+        self._avoid_capture_region()
+
+    def _on_region_selected(self, x: int, y: int, w: int, h: int, auto: bool = False) -> None:
         self.config.set("capture", "region", value=[x, y, w, h])
         self.config.save()
         self.game_memory.update_game(self.director.current_game_id, capture_region=[x, y, w, h])
         self.ocr_worker.set_region((x, y, w, h))
         if self._auto_start_after_pick:
             self._auto_start_after_pick = False
+            how = "自动识别到" if auto else "已框选"
             self.append_system_message(
-                f"已框选对话框 ({w}×{h})，正在自动开启 OCR 捕获…"
+                f"{how}对话框 ({w}×{h})，正在自动开启 OCR 捕获…"
                 "你现在正常点游戏推剧情，搭子就会自动看台词陪你吐槽！"
             )
             self.ocr_worker.start()
@@ -940,8 +987,9 @@ class CompanionOverlayWindow(QWidget):
             self._maybe_auto_compact()
             self._avoid_capture_region()
         else:
+            how = "自动识别并保存" if auto else "已保存"
             self.append_system_message(
-                f"已保存对话框区域：({x}, {y}, {w}×{h})。\n"
+                f"{how}对话框区域：({x}, {y}, {w}×{h})。\n"
                 "下一步：点击顶栏「开始捕获」，再切回游戏正常推剧情即可（以后换游戏窗口位置再重新划区）。"
             )
         self._set_idle_status()

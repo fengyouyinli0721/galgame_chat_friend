@@ -180,6 +180,11 @@ class RapidOcrEngine:
         self._init_error: str | None = None
 
     def recognize(self, pil_image) -> str:
+        boxes = self.recognize_boxes(pil_image)
+        return " ".join(text for _box, text, _score in boxes).strip()
+
+    def recognize_boxes(self, pil_image) -> list[tuple[list, str, float]]:
+        """返回 [(四点框, 文本, 置信度)]，用于自动定位对话框。"""
         if self._engine is None and self._init_error is None:
             try:
                 from rapidocr_onnxruntime import RapidOCR  # type: ignore
@@ -197,10 +202,97 @@ class RapidOcrEngine:
 
         arr = np.array(pil_image.convert("RGB"))
         result, _ = self._engine(arr)
-        if not result:
-            return ""
-        lines = [str(item[1]).strip() for item in result if len(item) >= 2 and str(item[1]).strip()]
-        return " ".join(lines).strip()
+        out: list[tuple[list, str, float]] = []
+        for item in result or []:
+            if len(item) < 2:
+                continue
+            text = str(item[1]).strip()
+            if not text:
+                continue
+            score = float(item[2]) if len(item) >= 3 else 0.0
+            out.append((item[0], text, score))
+        return out
+
+
+def detect_dialogue_region(
+    boxes: list[tuple[list, str, float]],
+    screen_w: int,
+    screen_h: int,
+    min_chars: int = 6,
+    bottom_ratio: float = 0.55,
+) -> tuple[int, int, int, int] | None:
+    """从整屏 OCR 结果里猜出底部对话框：取最靠下、字最多的一段文本块。
+
+    只在屏幕下半部分找（排除标题栏、菜单、状态栏），返回屏幕坐标 (x, y, w, h)。
+    """
+    if not boxes:
+        return None
+
+    def bbox(box):
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    items = []
+    for box, text, score in boxes:
+        x1, y1, x2, y2 = bbox(box)
+        cy = (y1 + y2) / 2.0
+        width = x2 - x1
+        if cy < screen_h * bottom_ratio:
+            continue
+        if width < screen_w * 0.02 or len(text.strip()) < 2:
+            continue
+        items.append({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "text": text.strip(), "cy": cy,
+                      "h": max(1.0, y2 - y1)})
+
+    if not items:
+        return None
+
+    items.sort(key=lambda it: it["cy"])
+
+    def x_overlap(a: dict, b: dict) -> float:
+        left = max(a["x1"], b["x1"])
+        right = min(a["x2"], b["x2"])
+        if right <= left:
+            return 0.0
+        narrow = min(a["x2"] - a["x1"], b["x2"] - b["x1"]) or 1.0
+        return (right - left) / narrow
+
+    # 按“行”聚类：垂直间距不超过一行半、且横向有重叠，就并成同一个对话框
+    groups: list[list[dict]] = [[items[0]]]
+    for it in items[1:]:
+        prev = groups[-1][-1]
+        line_h = max(prev["h"], it["h"])
+        close = (it["cy"] - prev["cy"]) <= line_h * 1.6
+        if close and x_overlap(prev, it) > 0.15:
+            groups[-1].append(it)
+        else:
+            groups.append([it])
+
+    def group_text_len(g):
+        return sum(len(x["text"]) for x in g)
+
+    best = max(groups, key=group_text_len)
+    if group_text_len(best) < min_chars:
+        return None
+
+    x1 = min(it["x1"] for it in best)
+    y1 = min(it["y1"] for it in best)
+    x2 = max(it["x2"] for it in best)
+    y2 = max(it["y2"] for it in best)
+
+    # 对话框通常横跨大半个屏幕；窄条（日期、图标旁的小字）不算
+    if (x2 - x1) < screen_w * 0.2:
+        return None
+
+    pad_x, pad_y = 14, 10
+    x = max(0, int(x1) - pad_x)
+    y = max(0, int(y1) - pad_y)
+    w = min(screen_w - x, int(x2 - x1) + pad_x * 2)
+    h = min(screen_h - y, int(y2 - y1) + pad_y * 2)
+    if w < 40 or h < 16:
+        return None
+    return x, y, w, h
 
 
 class ScreenOcrCaptureWorker:
@@ -236,6 +328,7 @@ class ScreenOcrCaptureWorker:
         self.debug = bool(debug)
 
         self._last_debug_ts = 0.0
+        self._empty_ocr_streak = 0
         self.skip_detector = SkipDetector(enabled=ignore_skip)
         self._ocr = RapidOcrEngine()
         self._stop_event = threading.Event()
@@ -350,7 +443,14 @@ class ScreenOcrCaptureWorker:
 
                     if text and text_similarity(text, self._last_emitted_text) < 0.88:
                         self._last_emitted_text = text
+                        self._empty_ocr_streak = 0
                         self.on_text(text)
+                    elif not text:
+                        self._empty_ocr_streak += 1
+                        if self._empty_ocr_streak == 2 and self.on_status:
+                            self.on_status(
+                                "选区里没识别到文字：多半是选区偏了或游戏窗口动过，点顶栏「自动」重新定位对话框。"
+                            )
 
                 if self.debug and (now - self._last_debug_ts) >= 1.0 and self.on_status:
                     self._last_debug_ts = now

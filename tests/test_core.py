@@ -475,6 +475,49 @@ class CaptureDetectionTests(unittest.TestCase):
         self.assertAlmostEqual(worker.change_ratio, base * 2, places=6)
 
 
+class AutoRegionTests(unittest.TestCase):
+    """自动划区：从整屏 OCR 框里挑出底部对话框（含角色名）。"""
+
+    @staticmethod
+    def _box(x1, y1, x2, y2):
+        return [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+
+    def test_picks_dialogue_block_and_skips_top_ui(self) -> None:
+        from core.capture import detect_dialogue_region
+
+        boxes = [
+            (self._box(37, 31, 507, 60), "【汉化组】若能与你再次相见 ver1.0", 1.0),
+            (self._box(23, 72, 484, 108), "系统(S) 文字显示(C) 画面(V) 帮助(H)", 0.93),
+            (self._box(1703, 390, 2330, 415), "OCR 监听中 · 画面变化 0.00%", 0.95),
+            (self._box(302, 1145, 427, 1215), "未喜", 1.0),
+            (self._box(261, 1263, 1720, 1319), "「我放学后打算去问，结果那时候老师已经开始社团活动了。", 0.99),
+            (self._box(295, 1335, 726, 1397), "所以没能问成。」", 0.94),
+            (self._box(63, 1523, 101, 1546), "-16°", 0.83),
+        ]
+        region = detect_dialogue_region(boxes, 2560, 1600)
+        self.assertIsNotNone(region)
+        x, y, w, h = region
+        self.assertLessEqual(y, 1145, "角色名应被包含进来")
+        self.assertGreaterEqual(y + h, 1397, "两行台词都要覆盖")
+        self.assertLessEqual(x, 261)
+        self.assertGreaterEqual(x + w, 1720)
+        self.assertNotIn(y, range(0, 400), "不能把标题栏/顶部 UI 框进来")
+
+    def test_ignores_short_ui_labels_when_no_dialogue(self) -> None:
+        from core.capture import detect_dialogue_region
+
+        boxes = [
+            (self._box(37, 31, 507, 60), "标题栏", 1.0),
+            (self._box(2409, 1551, 2526, 1585), "2026/12/8", 0.9),
+        ]
+        self.assertIsNone(detect_dialogue_region(boxes, 2560, 1600))
+
+    def test_empty_boxes_returns_none(self) -> None:
+        from core.capture import detect_dialogue_region
+
+        self.assertIsNone(detect_dialogue_region([], 1920, 1080))
+
+
 if __name__ == "__main__":
     unittest.main()
 
