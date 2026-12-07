@@ -88,6 +88,8 @@ class OpenAICompatClient:
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.timeout_sec = float(timeout_sec)
+        # 某些模型不接受非默认 temperature，遇到 400 后自动降级为“不传 temperature”
+        self._drop_temperature = False
         self.provider = LLMProvider(name=name, base_url=base_url, api_key=api_key, model=model)
         self.apply_provider(self.provider)
 
@@ -140,13 +142,23 @@ class OpenAICompatClient:
         payload: dict[str, Any] = {
             "model": p.model,
             "messages": messages,
-            "temperature": self.temperature,
             "max_tokens": self.max_tokens,
         }
+        if not self._drop_temperature:
+            payload["temperature"] = self.temperature
 
         try:
             with httpx.Client(timeout=self._effective_timeout()) as client:
                 resp = client.post(url, headers=headers, json=payload)
+                # 某些模型（如新的 Claude）不接受非默认 temperature：自动去掉再试一次
+                if (
+                    resp.status_code == 400
+                    and not self._drop_temperature
+                    and "temperature" in resp.text.lower()
+                ):
+                    self._drop_temperature = True
+                    payload.pop("temperature", None)
+                    resp = client.post(url, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             raise LLMUnavailable(f"[{p.name}] 请求超时（{self._effective_timeout():.0f}s）") from exc
         except Exception as exc:  # 连接失败、DNS、TLS 等
