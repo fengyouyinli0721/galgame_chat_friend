@@ -127,6 +127,11 @@ class CompanionOverlayWindow(QWidget):
         self._win_key_timer.setInterval(50)
         self._win_key_timer.timeout.connect(self._poll_windows_key)
 
+        # 全屏/无边框游戏置顶守护：定期无抢焦重新把悬浮窗推到 HWND_TOPMOST 顶部
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.setInterval(800)
+        self._topmost_timer.timeout.connect(self._ensure_win32_topmost)
+
         self._auto_start_after_pick = False
 
         self._setup_window()
@@ -136,12 +141,14 @@ class CompanionOverlayWindow(QWidget):
         self._refresh_persona_ui()
         self._refresh_game_selector()
         self._set_idle_status()
+        if self.config.get("window", "always_on_top", default=True):
+            self._topmost_timer.start()
 
         self.append_system_message(
             "【3步快速上手】\n"
             "① 选游戏 & 划区：先在上方选好当前游戏记忆区 → 点「划区」，按住左键框住对话框松手。\n"
             "② 开始捕获：点「开始捕获」，程序自动识别新台词并按游戏隔离记忆（绝不串戏）。\n"
-            "③ 随时对话 & 穿透：底部直接找搭子聊天；点「穿透」防误触，按 Windows 键立即解除。"
+            "③ 全屏提示：已开启强力置顶守护（兼容无边框全屏）；若某些老 Galgame 是“独占全屏”把悬浮窗盖住了，在游戏设置里改成「窗口化 / 无边框全屏」即可正常悬浮！"
         )
 
     def _setup_window(self) -> None:
@@ -162,6 +169,7 @@ class CompanionOverlayWindow(QWidget):
         """平滑淡入主悬浮窗。"""
         self.setWindowOpacity(0.0)
         self.show()
+        self._ensure_win32_topmost()
         self._win_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._win_anim.setDuration(260)
         self._win_anim.setStartValue(0.0)
@@ -515,6 +523,36 @@ class CompanionOverlayWindow(QWidget):
         self._apply_container_style()
         self._save_window_geometry()
 
+    def _ensure_win32_topmost(self) -> None:
+        """无抢焦强制保持在全屏/无边框游戏窗口之上（HWND_TOPMOST + SWP_NOACTIVATE）。"""
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        if not self.config.get("window", "always_on_top", default=True):
+            return
+        # 若正在框选区域，不要压住全屏选区遮罩
+        if self._region_picker is not None and self._region_picker.isVisible():
+            return
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        HWND_TOPMOST = -1
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        SWP_SHOWWINDOW = 0x0040
+        try:
+            ctypes.windll.user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        except Exception:
+            pass
+
     def _apply_win32_click_through(self, enabled: bool) -> None:
         """通过 Win32 WS_EX_TRANSPARENT 直接切换鼠标穿透，避免 Qt setWindowFlags 重建窗口导致异常。"""
         if sys.platform != "win32":
@@ -537,14 +575,16 @@ class CompanionOverlayWindow(QWidget):
         else:
             new_style = ex_style & ~WS_EX_TRANSPARENT
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+        HWND_TOPMOST = -1
+        SWP_NOACTIVATE = 0x0010
         user32.SetWindowPos(
             hwnd,
+            HWND_TOPMOST,
             0,
             0,
             0,
             0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         )
 
     def _is_windows_key_down(self) -> bool:
@@ -936,6 +976,7 @@ class CompanionOverlayWindow(QWidget):
         self._clipboard_timer.stop()
         self._busy_timer.stop()
         self._win_key_timer.stop()
+        self._topmost_timer.stop()
         self._save_window_geometry()
         self.config.save()
         self.tray.hide()
