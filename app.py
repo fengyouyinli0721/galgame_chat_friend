@@ -60,6 +60,7 @@ def main() -> int:
             max_wait_sec=float(config.get("director", "max_wait_sec", default=10)),
             chat_cooldown_sec=float(config.get("director", "chat_cooldown_sec", default=12)),
             anti_spoiler=bool(config.get("director", "anti_spoiler", default=True)),
+            nsfw_mode=str(config.get("director", "nsfw_mode", default="mute")),
             max_memory_items=int(config.get("dsh_memory", "max_items_per_persona", default=12)),
         )
 

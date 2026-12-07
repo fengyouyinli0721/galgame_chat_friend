@@ -33,12 +33,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "poll_interval_ms": 300,
         "stable_ms": 500,
         "region": None,
+        "ignore_skip": True,
     },
     "director": {
         "buffer_lines": 3,
         "max_wait_sec": 10,
         "chat_cooldown_sec": 12,
         "anti_spoiler": True,
+        "nsfw_mode": "mute",
     },
     "window": {
         "x": 1120,

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.capture import ScreenOcrCaptureWorker
+from core.capture import ScreenOcrCaptureWorker, is_ctrl_key_down
 from core.config import ConfigManager, PROJECT_ROOT
 from core.director import ChatDirector, ChatReply
 from core.dsh_memory import DshMemoryBridge
@@ -67,6 +67,7 @@ class CompanionOverlayWindow(QWidget):
     sig_busy_changed = Signal(bool, str, str)  # (is_busy, status_text, accent_color)
     sig_typing_start = Signal(str, str)        # (who, accent_color)
     sig_typing_stop = Signal()
+    sig_skip_changed = Signal(bool)            # True = 正在快进静默
 
     def __init__(
         self,
@@ -103,9 +104,11 @@ class CompanionOverlayWindow(QWidget):
         self.ocr_worker = ScreenOcrCaptureWorker(
             on_text=lambda txt: self.sig_game_line_captured.emit(txt),
             on_status=lambda msg: self.sig_system_notice.emit(msg),
+            on_skip_changed=lambda skipping: self.sig_skip_changed.emit(skipping),
             region=region_tuple,
             poll_interval_ms=int(config.get("capture", "poll_interval_ms", default=300)),
             stable_ms=int(config.get("capture", "stable_ms", default=500)),
+            ignore_skip=bool(config.get("capture", "ignore_skip", default=True)),
         )
 
         # 剪贴板轮询定时器
@@ -442,6 +445,7 @@ class CompanionOverlayWindow(QWidget):
         self.sig_busy_changed.connect(self._on_busy_changed)
         self.sig_typing_start.connect(self._show_typing_card)
         self.sig_typing_stop.connect(self._hide_typing_card)
+        self.sig_skip_changed.connect(self._on_skip_state_changed)
 
     # ---------- 运作状态反馈 ----------
     def _set_idle_status(self) -> None:
@@ -788,7 +792,17 @@ class CompanionOverlayWindow(QWidget):
             self.btn_capture.setText("停止捕获")
             self._set_idle_status()
 
+    def _on_skip_state_changed(self, skipping: bool) -> None:
+        if skipping:
+            self.pulse_dot.set_state("#FBBF24", pulsing=False)
+            self.lbl_status.setText("检测到快进 (Skip) · 静默不读")
+        else:
+            if self._active_requests == 0:
+                self._set_idle_status()
+
     def _poll_clipboard(self) -> None:
+        if bool(self.config.get("capture", "ignore_skip", default=True)) and is_ctrl_key_down():
+            return
         text = QGuiApplication.clipboard().text().strip()
         if text and text != self._last_clipboard_text and len(text) <= 400:
             self._last_clipboard_text = text
@@ -902,6 +916,8 @@ class CompanionOverlayWindow(QWidget):
             self.director.buffer_lines = int(self.config.get("director", "buffer_lines", default=3))
             self.director.chat_cooldown_sec = float(self.config.get("director", "chat_cooldown_sec", default=12))
             self.director.anti_spoiler = bool(self.config.get("director", "anti_spoiler", default=True))
+            self.director.nsfw_mode = str(self.config.get("director", "nsfw_mode", default="mute"))
+            self.ocr_worker.set_ignore_skip(bool(self.config.get("capture", "ignore_skip", default=True)))
             self.memory_bridge.set_data_dir(str(self.config.get("dsh_memory", "data_dir", default="")))
             self.append_system_message("设置已保存并立即生效。")
 

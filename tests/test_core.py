@@ -7,9 +7,12 @@ import shutil
 import unittest
 import uuid
 
+from core.capture import SkipDetector
+from core.content_guard import is_nsfw_line
 from core.director import ChatDirector
 from core.dsh_memory import DshMemoryBridge
 from core.game_memory import GameMemoryStore
+from core.llm_client import LLMError
 from core.personas import Persona, PersonaStore
 
 
@@ -183,6 +186,75 @@ class CoreLogicTests(unittest.TestCase):
         reloaded = gm.get_game(g2.id)
         self.assertIsNotNone(reloaded)
         self.assertEqual(reloaded.summary, new_sum)
+
+    def test_skip_detector_ctrl_and_burst_mode(self) -> None:
+        det = SkipDetector(enabled=True, burst_window_sec=1.5, burst_threshold=4, resume_quiet_sec=1.2)
+        # 1) 按住 Ctrl 立刻进入快进静默
+        skipping, changed = det.update(changed=False, ctrl_down=True, now=1.0)
+        self.assertTrue(skipping)
+        self.assertTrue(changed)
+        # 松开 Ctrl 后未满静默恢复时间仍保持跳过
+        skipping, _ = det.update(changed=False, ctrl_down=False, now=1.5)
+        self.assertTrue(skipping)
+        # 画面彻底停稳 1.2s 后自动退出快进
+        skipping, changed = det.update(changed=False, ctrl_down=False, now=2.3)
+        self.assertFalse(skipping)
+        self.assertTrue(changed)
+
+        # 2) 游戏内点 SKIP 按钮（没按 Ctrl，但 1.5s 内连续翻页 >=4 次）
+        for t in (10.0, 10.3, 10.6):
+            skipping, _ = det.update(changed=True, ctrl_down=False, now=t)
+            self.assertFalse(skipping)
+        skipping, changed = det.update(changed=True, ctrl_down=False, now=10.9)
+        self.assertTrue(skipping)
+        self.assertTrue(changed)
+
+    def test_nsfw_mute_sanitize_and_safety_fallback(self) -> None:
+        self.assertFalse(is_nsfw_line("放学一起去吃拉面吧，今天我请客！"))
+        self.assertTrue(is_nsfw_line("她的呼吸急促，发出细碎的娇喘，大腿内侧已经湿透。"))
+
+        fake_llm = _FakeLLM("正常吐槽")
+        director = ChatDirector(
+            llm_client=fake_llm,  # type: ignore[arg-type]
+            persona_store=self.store,
+            memory_bridge=self.bridge,
+            active_persona_ids=["ah_tian"],
+            buffer_lines=1,
+            nsfw_mode="mute",
+        )
+        # 首次遇到 R18：本地回避提示，绝不发给 LLM
+        reps = director.record_game_line("她的呼吸急促，发出细碎的娇喘，大腿内侧已经湿透。", now=1.0)
+        self.assertEqual(len(reps), 1)
+        self.assertIn("回避", reps[0].text)
+        self.assertEqual(len(fake_llm.calls), 0)
+
+        # 连续处于 R18 片段中：彻底静默不刷屏
+        reps2 = director.record_game_line("继续发出呻吟与喘息，下体湿润。", now=2.0)
+        self.assertEqual(reps2, [])
+        self.assertEqual(len(fake_llm.calls), 0)
+
+        # 回归正常剧情 2 句后自动恢复陪玩
+        self.assertEqual(director.record_game_line("第二天清晨，阳光洒进房间。", now=3.0), [])
+        resumed = director.record_game_line("早安，昨晚睡得好吗？", now=4.0)
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(len(fake_llm.calls), 1)
+
+        # 即使关闭本地过滤，遇到 API 审核拦截也能优雅兜底不弹生硬报错
+        class _BlockedLLM:
+            def chat_completion(self, _messages):
+                raise LLMError("LLM 返回 HTTP 400：PROHIBITED_CONTENT safety filter")
+
+        director_off = ChatDirector(
+            llm_client=_BlockedLLM(),  # type: ignore[arg-type]
+            persona_store=self.store,
+            memory_bridge=self.bridge,
+            active_persona_ids=["ah_tian"],
+            buffer_lines=1,
+            nsfw_mode="off",
+        )
+        fallback = director_off.record_game_line("触发审核的台词", now=5.0)
+        self.assertEqual(len(fallback), 1)
+        self.assertIn("回避", fallback[0].text)
 
 
 if __name__ == "__main__":

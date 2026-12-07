@@ -28,6 +28,7 @@ capture:
   mode: "ocr"              # ocr | clipboard
   poll_interval_ms: 300    # 截屏检测间隔
   stable_ms: 500           # 画面稳定多久认为打字机结束
+  ignore_skip: true        # 按住 Ctrl 或游戏内 Skip 高频快进时自动静默不读
   # 对话框截图区域 [x, y, width, height]，可通过界面“划区”按钮框选
   region: null
 
@@ -37,6 +38,7 @@ director:
   max_wait_sec: 10         # 超过多少秒自动触发一次
   chat_cooldown_sec: 12    # 你刚跟 AI 聊完天后的保护期，防止自动吐槽插嘴
   anti_spoiler: true       # 严格防剧透模式
+  nsfw_mode: "mute"        # 遇到 R18 内容时的处理：mute(静默回避) | sanitize(脱敏占位) | off(不拦截)
 
 # 透明悬浮留言窗状态
 window:

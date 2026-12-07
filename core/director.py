@@ -7,9 +7,15 @@ import re
 import time
 from typing import Callable
 
+from .content_guard import (
+    VALID_NSFW_MODES,
+    build_avoidance_line,
+    is_nsfw_line,
+    is_safety_block_error,
+)
 from .dsh_memory import DshMemoryBridge
 from .game_memory import GameMemoryStore, GameProfile
-from .llm_client import OpenAICompatClient, parse_json_payload
+from .llm_client import LLMError, OpenAICompatClient, parse_json_payload
 from .personas import Persona, PersonaStore
 
 MENTION_RE = re.compile(r"^@([^\s@:：]+)\s*(.*)$", re.DOTALL)
@@ -50,6 +56,7 @@ class ChatDirector:
         max_wait_sec: float = 10.0,
         chat_cooldown_sec: float = 12.0,
         anti_spoiler: bool = True,
+        nsfw_mode: str = "mute",
         max_memory_items: int = 12,
     ) -> None:
         self.llm = llm_client
@@ -62,6 +69,7 @@ class ChatDirector:
         self.max_wait_sec = max(2.0, float(max_wait_sec))
         self.chat_cooldown_sec = max(0.0, float(chat_cooldown_sec))
         self.anti_spoiler = bool(anti_spoiler)
+        self.nsfw_mode = nsfw_mode if nsfw_mode in VALID_NSFW_MODES else "mute"
         self.max_memory_items = max(1, int(max_memory_items))
 
         self.current_game_id: str = current_game_id or "default_game"
@@ -69,6 +77,8 @@ class ChatDirector:
         self._pending_game_lines: list[str] = []
         self._last_auto_trigger_at: float = 0.0
         self._last_user_chat_at: float = 0.0
+        self._in_nsfw_scene: bool = False
+        self._nsfw_quiet_normal_count: int = 0
 
         if self.game_memory is not None:
             self.switch_game(self.current_game_id)
@@ -81,6 +91,8 @@ class ChatDirector:
         self._pending_game_lines.clear()
         self._last_auto_trigger_at = 0.0
         self._last_user_chat_at = 0.0
+        self._in_nsfw_scene = False
+        self._nsfw_quiet_normal_count = 0
 
         if self.game_memory is None:
             return None
@@ -161,11 +173,50 @@ class ChatDirector:
         return self.get_active_personas()
 
     def record_game_line(self, text: str, now: float | None = None) -> list[ChatReply]:
-        """接收一条游戏台词；根据节流与对话保护期决定是否触发 AI 自动吐槽。"""
+        """接收一条游戏台词；先做 R18 策略判断，再按节流与对话保护期决定是否触发 AI 自动吐槽。"""
         cleaned = (text or "").strip()
         if not cleaned:
             return []
         ts = time.monotonic() if now is None else now
+
+        # R18 / 成人剧情本地处理（mute 静默回避 / sanitize 脱敏占位 / off 不拦截）
+        if self.nsfw_mode != "off" and is_nsfw_line(cleaned):
+            self._nsfw_quiet_normal_count = 0
+            first_enter = not self._in_nsfw_scene
+            self._in_nsfw_scene = True
+            self._pending_game_lines.clear()
+            if first_enter:
+                if self.nsfw_mode == "sanitize":
+                    self._append_timeline(
+                        TimelineEvent(
+                            kind="game",
+                            speaker="游戏",
+                            text="（角色之间进入亲密互动片段，原文已本地脱敏省略）",
+                            timestamp=ts,
+                        )
+                    )
+                active = self.get_active_personas()
+                lead = active[0]
+                return [
+                    ChatReply(
+                        persona_id=lead.id,
+                        persona_name=lead.name,
+                        tag=lead.tag,
+                        color=lead.color,
+                        text=build_avoidance_line(lead.name, self.nsfw_mode),
+                        delay_ms=0,
+                    )
+                ]
+            return []
+
+        if self._in_nsfw_scene:
+            # 连续出现 2 句正常台词后视为已离开 R18 片段，恢复正常陪玩
+            self._nsfw_quiet_normal_count += 1
+            if self._nsfw_quiet_normal_count < 2:
+                return []
+            self._in_nsfw_scene = False
+            self._nsfw_quiet_normal_count = 0
+
         self._append_timeline(TimelineEvent(kind="game", speaker="游戏", text=cleaned, timestamp=ts))
         self._pending_game_lines.append(cleaned)
 
@@ -199,7 +250,22 @@ class ChatDirector:
             mode="reaction",
             focus_lines=recent_batch,
         )
-        raw = self.llm.chat_completion(messages)
+        try:
+            raw = self.llm.chat_completion(messages)
+        except LLMError as exc:
+            if is_safety_block_error(str(exc)):
+                lead = personas[0]
+                return [
+                    ChatReply(
+                        persona_id=lead.id,
+                        persona_name=lead.name,
+                        tag=lead.tag,
+                        color=lead.color,
+                        text=f"（{lead.name}红着脸别过头）这段画面太刺激被系统屏蔽啦，我先回避一下～",
+                        delay_ms=0,
+                    )
+                ]
+            raise
         replies = self._parse_replies(raw, personas)
         for rep in replies:
             self._append_timeline(

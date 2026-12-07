@@ -311,6 +311,17 @@ class SettingsDialog(QDialog):
         self.chk_anti_spoiler = QCheckBox("开启严格防剧透铁律")
         self.chk_anti_spoiler.setChecked(bool(self.config.get("director", "anti_spoiler", default=True)))
 
+        self.chk_ignore_skip = QCheckBox("按 Ctrl 或游戏 Skip 快进时自动静默不读")
+        self.chk_ignore_skip.setChecked(bool(self.config.get("capture", "ignore_skip", default=True)))
+
+        self.cmb_nsfw_mode = QComboBox()
+        self.cmb_nsfw_mode.addItem("静默回避（不发给AI、不污染记忆，推荐）", "mute")
+        self.cmb_nsfw_mode.addItem("脱敏占位（不传原文，仅记录“亲密互动”保连贯）", "sanitize")
+        self.cmb_nsfw_mode.addItem("不拦截（仅在 API 触发审核拦截时兜底回避）", "off")
+        cur_nsfw = str(self.config.get("director", "nsfw_mode", default="mute"))
+        nsfw_idx = self.cmb_nsfw_mode.findData(cur_nsfw)
+        self.cmb_nsfw_mode.setCurrentIndex(nsfw_idx if nsfw_idx >= 0 else 0)
+
         self.ed_dsh_dir = QLineEdit(str(self.config.get("dsh_memory", "data_dir", default="")))
         self.ed_dsh_dir.setPlaceholderText("留空自动探测 ~/.dsh/gemini-memory")
 
@@ -319,8 +330,10 @@ class SettingsDialog(QDialog):
         form.addRow("模型名：", self.ed_model)
         form.addRow("温度：", self.sp_temp)
         form.addRow("捕获模式：", self.cmb_capture_mode)
+        form.addRow("快进保护：", self.chk_ignore_skip)
         form.addRow("攒几句自动吐槽：", self.sp_buffer_lines)
         form.addRow("聊天保护期(秒)：", self.sp_cooldown)
+        form.addRow("遇到 R18 内容：", self.cmb_nsfw_mode)
         form.addRow("", self.chk_anti_spoiler)
         form.addRow("DSH 记忆目录：", self.ed_dsh_dir)
 
@@ -339,9 +352,11 @@ class SettingsDialog(QDialog):
         self.config.set("llm", "model", value=self.ed_model.text().strip())
         self.config.set("llm", "temperature", value=self.sp_temp.value())
         self.config.set("capture", "mode", value=self.cmb_capture_mode.currentData())
+        self.config.set("capture", "ignore_skip", value=self.chk_ignore_skip.isChecked())
         self.config.set("director", "buffer_lines", value=self.sp_buffer_lines.value())
         self.config.set("director", "chat_cooldown_sec", value=self.sp_cooldown.value())
         self.config.set("director", "anti_spoiler", value=self.chk_anti_spoiler.isChecked())
+        self.config.set("director", "nsfw_mode", value=self.cmb_nsfw_mode.currentData())
         self.config.set("dsh_memory", "data_dir", value=self.ed_dsh_dir.text().strip())
         self.config.save()
         self.accept()

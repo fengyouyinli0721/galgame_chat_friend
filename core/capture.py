@@ -1,7 +1,10 @@
-"""汉化 Galgame 文本捕获层：屏幕选区打字机防抖 + RapidOCR，以及剪贴板监听。"""
+"""汉化 Galgame 文本捕获层：屏幕选区打字机防抖 + Skip 快进自动静默 + RapidOCR。"""
 from __future__ import annotations
 
+from collections import deque
+import ctypes
 from difflib import SequenceMatcher
+import sys
 import threading
 import time
 from typing import Callable, Optional
@@ -27,6 +30,80 @@ def image_diff_score(img_a, img_b) -> float:
         return 0.0
     total = sum(abs(x - y) for x, y in zip(bytes_a, bytes_b))
     return total / len(bytes_a)
+
+
+def is_ctrl_key_down() -> bool:
+    """检测是否按住 Ctrl 键（绝大多数 Galgame 引擎的默认快进 Skip 键）。"""
+    if sys.platform != "win32":
+        return False
+    VK_CONTROL = 0x11
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+    except Exception:
+        return False
+
+
+class SkipDetector:
+    """快进（Skip）状态检测器：同时拦截“按住 Ctrl 快进”与“点击游戏内 SKIP 按钮高频翻页”。"""
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        burst_window_sec: float = 1.6,
+        burst_threshold: int = 4,
+        resume_quiet_sec: float = 1.5,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.burst_window_sec = float(burst_window_sec)
+        self.burst_threshold = max(2, int(burst_threshold))
+        self.resume_quiet_sec = float(resume_quiet_sec)
+
+        self._change_timestamps: deque[float] = deque(maxlen=20)
+        self._skipping: bool = False
+        self._last_activity_ts: float = 0.0
+
+    @property
+    def is_skipping(self) -> bool:
+        return self._skipping
+
+    def reset(self) -> None:
+        self._change_timestamps.clear()
+        self._skipping = False
+        self._last_activity_ts = 0.0
+
+    def update(self, *, changed: bool, ctrl_down: bool, now: float | None = None) -> tuple[bool, bool]:
+        """更新一帧状态，返回 (当前是否处于快进静默中, 状态是否刚刚发生变化)。"""
+        if not self.enabled:
+            was = self._skipping
+            self._skipping = False
+            return False, was
+
+        ts = time.monotonic() if now is None else now
+        was_skipping = self._skipping
+
+        if ctrl_down:
+            self._skipping = True
+            self._last_activity_ts = ts
+            return True, (not was_skipping)
+
+        if changed:
+            self._last_activity_ts = ts
+            self._change_timestamps.append(ts)
+            while self._change_timestamps and (ts - self._change_timestamps[0]) > self.burst_window_sec:
+                self._change_timestamps.popleft()
+            if len(self._change_timestamps) >= self.burst_threshold:
+                self._skipping = True
+                return True, (not was_skipping)
+
+        if self._skipping:
+            # 只有画面彻底停稳达到 resume_quiet_sec 才退出快进静默
+            if (ts - self._last_activity_ts) >= self.resume_quiet_sec:
+                self._skipping = False
+                self._change_timestamps.clear()
+                return False, True
+            return True, False
+
+        return False, False
 
 
 class RapidOcrEngine:
@@ -61,22 +138,26 @@ class RapidOcrEngine:
 
 
 class ScreenOcrCaptureWorker:
-    """后台线程：按 poll_interval_ms 截取对话框区域，等打字机稳定 stable_ms 后跑 OCR。"""
+    """后台线程：按 poll_interval_ms 截取对话框区域，等打字机稳定 stable_ms 后跑 OCR；自动忽略 Skip 快进。"""
 
     def __init__(
         self,
         on_text: Callable[[str], None],
         on_status: Callable[[str], None] | None = None,
+        on_skip_changed: Callable[[bool], None] | None = None,
         region: tuple[int, int, int, int] | None = None,
         poll_interval_ms: int = 300,
         stable_ms: int = 500,
+        ignore_skip: bool = True,
     ) -> None:
         self.on_text = on_text
         self.on_status = on_status
+        self.on_skip_changed = on_skip_changed
         self.region = region  # (x, y, w, h)
         self.poll_interval_ms = max(120, int(poll_interval_ms))
         self.stable_ms = max(200, int(stable_ms))
 
+        self.skip_detector = SkipDetector(enabled=ignore_skip)
         self._ocr = RapidOcrEngine()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -84,6 +165,11 @@ class ScreenOcrCaptureWorker:
 
     def set_region(self, region: tuple[int, int, int, int] | None) -> None:
         self.region = region
+
+    def set_ignore_skip(self, enabled: bool) -> None:
+        self.skip_detector.enabled = bool(enabled)
+        if not enabled:
+            self.skip_detector.reset()
 
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
@@ -95,6 +181,7 @@ class ScreenOcrCaptureWorker:
             if self.on_status:
                 self.on_status("请先点击顶栏“划区”框选 Galgame 对话框区域。")
             return
+        self.skip_detector.reset()
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -104,6 +191,7 @@ class ScreenOcrCaptureWorker:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
         self._thread = None
+        self.skip_detector.reset()
 
     def _run_loop(self) -> None:
         try:
@@ -115,7 +203,7 @@ class ScreenOcrCaptureWorker:
             return
 
         if self.on_status:
-            self.on_status("OCR 捕获已开启，等待新台词…")
+            self.on_status("OCR 捕获已开启，等待新台词…（按 Ctrl 或游戏 Skip 快进时会自动静默）")
 
         prev_thumb = None
         dirty = False
@@ -140,7 +228,22 @@ class ScreenOcrCaptureWorker:
                 diff = image_diff_score(prev_thumb, thumb)
                 prev_thumb = thumb
 
-                if diff > 2.8:
+                changed = diff > 2.8
+                skipping, state_changed = self.skip_detector.update(
+                    changed=changed,
+                    ctrl_down=is_ctrl_key_down(),
+                    now=now,
+                )
+                if state_changed and self.on_skip_changed:
+                    self.on_skip_changed(skipping)
+
+                if skipping:
+                    # 快进中：彻底丢弃中间画面，不触发 OCR
+                    dirty = False
+                    time.sleep(self.poll_interval_ms / 1000.0)
+                    continue
+
+                if changed:
                     dirty = True
                     last_change_ts = now
                 elif dirty and (now - last_change_ts) * 1000.0 >= self.stable_ms:
