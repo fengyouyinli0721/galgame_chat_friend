@@ -272,6 +272,7 @@ class _FakeHttpxClient:
 
     behaviour: dict[str, str] = {}
     calls: list[str] = []
+    payloads: list[dict] = []
 
     def __init__(self, timeout=None) -> None:
         self.timeout = timeout
@@ -284,6 +285,7 @@ class _FakeHttpxClient:
 
     def post(self, url: str, headers=None, json=None) -> _FakeResponse:  # noqa: A002
         type(self).calls.append(url)
+        type(self).payloads.append(dict(json or {}))
         mode = type(self).behaviour.get(url, "ok")
         if mode == "timeout":
             import httpx
@@ -299,6 +301,7 @@ class _FakeHttpxClient:
 class ProviderRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
         _FakeHttpxClient.calls = []
+        _FakeHttpxClient.payloads = []
         _FakeHttpxClient.behaviour = {}
 
     def _client(self, providers: list[dict], on_switch=None):
@@ -382,6 +385,48 @@ class ProviderRoutingTests(unittest.TestCase):
                 client.chat_completion([{"role": "user", "content": "hi"}])
         self.assertIn("所有渠道都失败了", str(ctx.exception))
         self.assertIn("超时", str(ctx.exception))
+
+    def test_extra_body_is_forwarded(self) -> None:
+        from unittest import mock
+
+        client = self._client(
+            {
+                "base_url": "https://a.example/v1",
+                "api_key": "k1",
+                "model": "deepseek-flash",
+                "extra_body": {"thinking": {"type": "disabled"}},
+                "providers": [],
+            }
+        )
+        with mock.patch("core.llm_client.httpx.Client", _FakeHttpxClient):
+            client.chat_completion([{"role": "user", "content": "hi"}])
+
+        payload = _FakeHttpxClient.payloads[-1]
+        self.assertEqual(payload.get("thinking"), {"type": "disabled"})
+        self.assertEqual(payload.get("model"), "deepseek-flash")
+        self.assertEqual(payload.get("messages"), [{"role": "user", "content": "hi"}])
+
+    def test_extra_body_can_drop_temperature(self) -> None:
+        """模型拒收 temperature 时，只补发一次不带 temperature 的请求。"""
+        from unittest import mock
+
+        client = self._client(
+            {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1", "providers": []}
+        )
+        calls = {"n": 0}
+
+        class _TempRejecting(_FakeHttpxClient):
+            def post(self, url, headers=None, json=None):  # noqa: A002
+                calls["n"] += 1
+                super().post(url, headers, json)
+                if "temperature" in (json or {}):
+                    return _FakeResponse(400, "model does not support non-default temperature")
+                return _FakeResponse(200, "", {"choices": [{"message": {"content": "ok"}}]})
+
+        with mock.patch("core.llm_client.httpx.Client", _TempRejecting):
+            text = client.chat_completion([{"role": "user", "content": "hi"}])
+        self.assertEqual(text, "ok")
+        self.assertEqual(calls["n"], 2)
 
     def test_single_provider_still_works(self) -> None:
         from unittest import mock

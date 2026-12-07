@@ -36,10 +36,13 @@ class LLMProvider:
     model: str = "gemini-2.5-flash"
     timeout_sec: float | None = None
     enabled: bool = True
+    # 额外请求体字段（例如 DeepSeek 的 thinking.type=disabled 关掉思考）
+    extra_body: dict[str, Any] = field(default_factory=dict)
     _last_error: str = field(default="", repr=False)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], index: int = 0) -> "LLMProvider":
+        extra = raw.get("extra_body")
         return cls(
             name=str(raw.get("name") or f"渠道{index + 1}").strip(),
             base_url=str(raw.get("base_url") or "").strip().rstrip("/"),
@@ -47,6 +50,7 @@ class LLMProvider:
             model=str(raw.get("model") or "").strip(),
             timeout_sec=(float(raw["timeout_sec"]) if raw.get("timeout_sec") else None),
             enabled=bool(raw.get("enabled", True)),
+            extra_body=dict(extra) if isinstance(extra, dict) else {},
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,6 +63,8 @@ class LLMProvider:
         }
         if self.timeout_sec:
             data["timeout_sec"] = self.timeout_sec
+        if self.extra_body:
+            data["extra_body"] = dict(self.extra_body)
         return data
 
     def is_complete(self) -> bool:
@@ -83,11 +89,13 @@ class OpenAICompatClient:
         max_tokens: int = 512,
         timeout_sec: float = 30.0,
         name: str = "主渠道",
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.timeout_sec = float(timeout_sec)
+        self.extra_body: dict[str, Any] = dict(extra_body or {})
         # 某些模型不接受非默认 temperature，遇到 400 后自动降级为“不传 temperature”
         self._drop_temperature = False
         self.provider = LLMProvider(name=name, base_url=base_url, api_key=api_key, model=model)
@@ -111,6 +119,8 @@ class OpenAICompatClient:
         self.provider.base_url = (provider.base_url or "https://api.openai.com/v1").rstrip("/")
         self.provider.model = (provider.model or "gemini-2.5-flash").strip()
         self.provider.api_key = (provider.api_key or "").strip()
+        if provider.extra_body:
+            self.extra_body = dict(provider.extra_body)
 
     def update(
         self,
@@ -146,6 +156,9 @@ class OpenAICompatClient:
         }
         if not self._drop_temperature:
             payload["temperature"] = self.temperature
+        for key, value in self.extra_body.items():
+            if key not in ("model", "messages"):
+                payload[key] = value
 
         try:
             with httpx.Client(timeout=self._effective_timeout()) as client:
@@ -217,6 +230,7 @@ class MultiProviderClient:
                 max_tokens=self.max_tokens,
                 timeout_sec=float(p.timeout_sec or self.timeout_sec),
                 name=p.name,
+                extra_body=dict(p.extra_body),
             )
             for p in providers
             if p.enabled
@@ -294,6 +308,7 @@ def providers_from_config(
     cfg = llm_cfg or {}
     providers: list[LLMProvider] = []
 
+    primary_extra = cfg.get("extra_body")
     primary = LLMProvider(
         name=str(cfg.get("name") or "主渠道"),
         base_url=str(cfg.get("base_url") or ""),
@@ -301,6 +316,7 @@ def providers_from_config(
         model=str(cfg.get("model") or ""),
         timeout_sec=float(cfg["timeout_sec"]) if cfg.get("timeout_sec") else timeout_sec,
         enabled=bool(cfg.get("enabled", True)),
+        extra_body=dict(primary_extra) if isinstance(primary_extra, dict) else {},
     )
     if primary.is_complete():
         providers.append(primary)
